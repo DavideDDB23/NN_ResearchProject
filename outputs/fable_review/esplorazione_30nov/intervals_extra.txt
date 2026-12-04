@@ -1,0 +1,39 @@
+ dataset  severity                                quantity  estimate   lo95   hi95
+ cifar10         3 E1 share of consistency risk at M2_cons     0.461  0.389  0.550
+ cifar10         3 M1_cons: share of cases with cons > eps     0.821  0.575  0.992
+ cifar10         3    M1_cons: share of cases with G > eps     0.017  0.000  0.100
+ cifar10         3   M1_cons: share of cases with E1 > eps     0.121  0.000  0.379
+ cifar10         3            M1_cons: mean accuracy gap G     0.012  0.003  0.021
+ cifar10         3               savings M1_cons - M2_cons     0.064  0.026  0.109
+ cifar10         3            tax: savings M2_e1 - M2_cons     0.092  0.066  0.114
+ cifar10         3          share of tax recovered by M2_w     0.333  0.291  0.402
+ cifar10         5 E1 share of consistency risk at M2_cons     0.358  0.235  0.489
+ cifar10         5 M1_cons: share of cases with cons > eps     0.996  0.983  1.000
+ cifar10         5    M1_cons: share of cases with G > eps     0.021  0.000  0.125
+ cifar10         5   M1_cons: share of cases with E1 > eps     0.350  0.125  0.608
+ cifar10         5            M1_cons: mean accuracy gap G     0.006 -0.009  0.020
+ cifar10         5               savings M1_cons - M2_cons     0.144  0.090  0.200
+ cifar10         5            tax: savings M2_e1 - M2_cons     0.140  0.089  0.194
+ cifar10         5          share of tax recovered by M2_w     0.219  0.160  0.330
+cifar100         3 E1 share of consistency risk at M2_cons     0.216  0.156  0.277
+cifar100         3 M1_cons: share of cases with cons > eps     0.462  0.212  0.733
+cifar100         3    M1_cons: share of cases with G > eps     0.000  0.000  0.000
+cifar100         3   M1_cons: share of cases with E1 > eps     0.000  0.000  0.000
+cifar100         3            M1_cons: mean accuracy gap G    -0.007 -0.011 -0.004
+cifar100         3               savings M1_cons - M2_cons     0.015  0.004  0.029
+cifar100         3            tax: savings M2_e1 - M2_cons     0.157  0.117  0.214
+cifar100         3          share of tax recovered by M2_w     0.303  0.216  0.409
+cifar100         5 E1 share of consistency risk at M2_cons     0.145  0.076  0.211
+cifar100         5 M1_cons: share of cases with cons > eps     0.908  0.767  1.000
+cifar100         5    M1_cons: share of cases with G > eps     0.000  0.000  0.000
+cifar100         5   M1_cons: share of cases with E1 > eps     0.012  0.000  0.075
+cifar100         5            M1_cons: mean accuracy gap G    -0.007 -0.011 -0.002
+cifar100         5               savings M1_cons - M2_cons     0.051  0.034  0.071
+cifar100         5            tax: savings M2_e1 - M2_cons     0.294  0.145  0.488
+cifar100         5          share of tax recovered by M2_w     0.161  0.095  0.327
+cifar10: corr(err9, share) = -0.824; share ~ 0.651 + -0.618 * err9 (n = 252)
+cifar10: corr(err9, tax) = 0.845; tax ~ 0.027 + 0.232 * err9 (n = 252)
+cifar10: corr(err9, sav) = -0.754; sav ~ 0.533 + -0.597 * err9 (n = 252)
+cifar100: corr(err9, share) = -0.866; share ~ 0.476 + -0.446 * err9 (n = 252)
+cifar100: corr(err9, tax) = 0.766; tax ~ -0.174 + 0.605 * err9 (n = 252)
+cifar100: corr(err9, sav) = -0.712; sav ~ 0.300 + -0.284 * err9 (n = 252)

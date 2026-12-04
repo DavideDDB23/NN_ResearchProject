@@ -425,7 +425,8 @@ M1 at the same severities: mean risk on the eval rows / share of the (seed, corr
   about 1% of the cases are above ε by more than two standard errors. With 100 splits per domain, the λ of M2 has a
   risk above ε in 6.7% (CIFAR10) and 5.7% (CIFAR100) of the calibrations when the risk is measured on the 7,000 rows
   outside the calibration. Still, at severity 3 only 59% of the clean savings are left on CIFAR10 and 53% on CIFAR100
-  (ε = 0.05; 95% intervals: 56% to 62% and 50% to 56%). Between the corruptions it goes from 41% for glass blur to
+  (ε = 0.05; 95% intervals: 52% to 67% and 44% to 62%, with the bootstrap corrected on 4 December 2026: see
+  `docs/findings.md`; the earlier 56% to 62% and 50% to 56% were too narrow). Between the corruptions it goes from 41% for glass blur to
   95% for brightness on CIFAR10. The share left grows with ε: on CIFAR10 it is 53% at ε = 0.02 and 65% at ε = 0.1.
 - **The regime matters.**
   - On CIFAR100 joint_sd keeps the most savings under shift (+0.036 over joint, on all three seeds). On CIFAR10 the
@@ -535,3 +536,30 @@ project document. It is an adaptation of Kiyani et al. 2026 and Gibbs et al. 202
 `tests/test_controller.py` checks it on a worst case stream, on a drifting stream and on adaptive adversaries. The
 bound is loose on the horizons of CIFAR: with ε = 0.05 and π = 0.05 it is 0.156 after 10,000 inputs and 0.081 after
 100,000.
+
+## Online part (phase C, rerun on 4 December 2026)
+
+A stream simulator over the saved logits (`outputs/fable_review/fase_c/sim.py` and `run.py`) runs the threshold
+controller of `src/eesavings/controller.py` with audits (π = 0.05, γ = 2e-4) on streams of 10,000 clean inputs
+followed by 30,000 shifted ones. The first runs (15 November, `outputs/fable_review/03b_fase_c.md`) measured adapted
+methods partly on the images used to fit them; after an external review they were run again on disjoint pools of
+images (`outputs/fable_review/fase_c_v3/`, details and every number in `docs/findings.md`, section "External review
+and fixes"). Net savings in the last 10,000 inputs, CIFAR10 and CIFAR100 at severity 3:
+
+- **The controller alone (M4)** keeps the risk at ε after a transient of about 5,000 inputs on CIFAR10 and saves 0.313
+  and 0.124, close to the threshold calibrated again offline (M2: 0.316 and 0.120, at a lower risk).
+- **An adaptation phase (M7w)** audits 25% of the inputs until it has 3,000 rows, fits one scale and one bias per class
+  on the logits of every head, then restarts the controller: +0.033 and +0.012 over M4 at the same risk, as much as
+  maps fitted offline on the new domain. Over the 30,000 inputs after the shift its net gain is only 0.000 and +0.002
+  (+0.017 and +0.012 at severity 5), and these numbers still favour it slightly, because between the fit and input
+  25,000 the stream draws from the images of the fit. By the end of the stream the phase pays back in 48% to 73% of
+  the cases (median over all cases: never on CIFAR10 at severity 3, 25,400 inputs on CIFAR100), after 14,000 to
+  21,000 inputs for those that do, and not at all if the domain changes again after 10,000 to 15,000 inputs.
+- **Starting the phase without knowing when the shift happens** costs almost nothing: a label-free detector on the
+  exit-1 probabilities, with its threshold chosen on clean streams, starts it 215 to 390 inputs after the shift (median)
+  and never before, and gives the same savings within 0.0002 over the 30,000 inputs.
+- **A cost-aware exit rule** (a score of agreement with exit 9 trained once on clean validation data, with a threshold
+  proportional to the remaining cost) gains +0.006 and +0.020 on clean data and +0.009 and +0.015 under shift, at no
+  cost. Over the 30,000 inputs after the shift it matches or beats the adaptation phase (+0.007 and +0.014, the first
+  within noise; at severity 5 −0.009 and +0.004, both within noise).
+- The long-run risk of every method stays under the bound of `docs/controller_bound.md` in every run.

@@ -20,6 +20,13 @@
 /outputs/fable_review/fase_c/*/events/
 /outputs/fable_review/fase_c/*/refs/
 /outputs/fable_review/fase_c/*/curves/
+/outputs/fable_review/fase_c_v3/*/summary/
+/outputs/fable_review/fase_c_v3/*/events/
+/outputs/fable_review/fase_c_v3/*/refs/
+/outputs/fable_review/fase_c_v3/*/curves/
+# the first version of the exploration report, rejected by the two reviewers (RISULTATI_esplorazione_v2.md says not
+# to cite it): kept on disk only
+/outputs/fable_review/esplorazione_30nov/RISULTATI_esplorazione_v1_bocciata.md
 /outputs/fable_review/fase_d/*/summary/
 /outputs/fable_review/fase_d/*/events/
 /outputs/fable_review/fase_d/*/refs/
@@ -32,6 +39,7 @@
 /outputs/fable_review/pilots/B1_bilancio/b1_levels.csv
 /outputs/fable_review/pilots/B1_bilancio/b1_exits.csv
 /outputs/fable_review/pilots/B1_bilancio/b1_frontier.csv
+/outputs/fable_review/esplorazione_30nov/aotl.csv
 /outputs/fable_review/fase_d/imagenet/out/tables/
 
 # python

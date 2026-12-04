@@ -12,13 +12,16 @@
 #             M4 controller; M5, M6, M7 controller plus one adaptation phase triggered at the shift (oracle trigger)
 #             with the rows that reached exit 9 alone, the audits, or both; M7f the same with every input audited
 #             during the phase; M7c continuous adaptation (no phase); M7t M7 with a trigger on lambda; M8 the maps
-#             fitted on 3,000 calibration rows of Q and lambda on the other 2,000 (oracle with adaptation); M8c
+#             fitted on 3,000 calibration rows of Q and lambda on the other 1,000 (oracle with adaptation); M8c
 #             the same maps swapped in at the shift, with the controller (restarted at the lambda of M8).
 #             M1, M2 and M8 make no audits (offline references); M7nr is M7 without the restart after the fit.
 #             M7w and M7cw: M7 and M7c with the maps fitted with weights 1/q (entry C.09). M7wg: M7w with a
-#             label-free guard that removes the maps when the domain changes (entry C.21).
+#             label-free guard that removes the maps when the domain changes (entry C.21). Added on 4 December 2026
+#             (outputs/fable_review/fase_c_v3/SPEC.md): M7wgd, M7wg with the phase started by a label-free detector
+#             on the exit-1 probabilities instead of the oracle trigger; M1h, M2h and M4h, that is M1, M2 and M4
+#             with the static cost-aware score of pilot B3 (hist_clean_cost, trained on the clean val rows).
 #             A suffix "@<gamma>" sets the step of the controller for one method (for the choice of gamma).
-# Lambda of M1 and start of every controller: UCB on the 5,000 clean calibration rows.
+# Lambda of M1 and start of every controller: UCB on the 4,000 clean calibration rows (5,000 until 3 December).
 # Output in --out: summary.csv (one row per network, domain, method, repetition, window), curves/<...>.npz (the
 # mean over the repetitions of cost, gross savings, z, accuracy, lambda and audits, every 100 inputs), events.csv.
 #
@@ -40,17 +43,19 @@ import pandas as pd
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, "scripts/6_block3_review")
-from sim import EPS, N_POOL, Stream, fit_diag, pools, simulate, ucb_lambda  # noqa: E402
-from review_common import fractions_of, load_labels, load_logits  # noqa: E402
+from sim import EPS, N_POOL, Stream, fit_diag, pools_v3, simulate, ucb_lambda  # noqa: E402
+from review_common import fractions_of, load_labels, load_logits, run_dir  # noqa: E402
 
 BLOCK = 100            # resolution of the curves
+STATIC = ("M1h", "M2h", "M4h")  # the methods with the static cost-aware score of pilot B3
 CIFAR101 = "outputs/fable_review/fase_d/cifar101"  # logits of CIFAR-10.1 (entry D.01, export_cifar101.py)
 WORST = 1000           # window of the worst risk
 
 
 def load_domains(dataset, regime, seed, names):
-    # logits and labels of the stream pool and logits of the calibration pool, for every domain name
-    cal_rows, stream_rows = pools()
+    # logits and labels of the stream pool (adaptation rows, then evaluation rows) and logits of the calibration pool,
+    # for every domain name (version 3 of the pools, 4 December 2026: outputs/fable_review/fase_c_v3/SPEC.md)
+    cal_rows, stream_rows = pools_v3()
     labels = load_labels(dataset, regime, seed)
     base = {"logits": {}, "labels": {}, "cal": {}}
     for name in names:
@@ -135,6 +140,19 @@ def method_spec(name, args, refs, segs):
             raise ValueError("M7wg needs --guard-kappa (chosen on clean streams by guard_calibrate.py)")
         spec = {"controller": True, "phase": {**phase, "rows": "both", "weighted": True},
                 "guard": {"kappa": args.guard_kappa, "window": args.guard_window}}
+    elif base == "M7wgd":  # M7wg with the phase started by the detector on the exit-1 probabilities (4 December 2026)
+        if args.guard_kappa is None or args.start_kappa is None:
+            raise ValueError("M7wgd needs --guard-kappa and --start-kappa (chosen on clean streams)")
+        spec = {"controller": True, "phase": {**phase, "trigger": "tv", "kappa": args.start_kappa,
+                                              "window": args.guard_window, "t_min": 0, "rows": "both",
+                                              "weighted": True},
+                "guard": {"kappa": args.guard_kappa, "window": args.guard_window}}
+    elif base == "M1h":  # the static cost-aware score of pilot B3 with the clean lambda, no audits (4 December 2026)
+        spec = {"lam_segments": [refs["lam1h"]] * len(segs), "score_tables": refs["h_pool"]}
+    elif base == "M2h":  # the same score with the lambda of every segment from its calibration rows (oracle)
+        spec = {"lam_segments": [refs["lam2h"][q] for q, _ in segs], "score_tables": refs["h_pool"]}
+    elif base == "M4h":  # the same score with the controller, started from the lambda of M1h
+        spec = {"controller": True, "score_tables": refs["h_pool"], "lam_init": refs["lam1h"]}
     elif base == "M7t":
         spec = {"controller": True, "phase": {"trigger": "lambda", "kappa": args.kappa, "window": args.window,
                                               "t_min": args.window, "pi_a": args.pi_a, "n_target": args.n_target,
@@ -160,7 +178,7 @@ def method_spec(name, args, refs, segs):
 
 
 def references(base, names):
-    # offline thresholds and maps of every domain, from its calibration pool (5,000 rows)
+    # offline thresholds and maps of every domain, from its calibration pool (4,000 rows)
     refs = {"lam1": ucb_lambda(base["cal"]["clean"]), "lam2": {}, "lam8": {}, "maps8": {}}
     for n in names:
         cal = base["cal"][n]
@@ -173,6 +191,22 @@ def references(base, names):
             scale, bias, _ = fit_diag(cal[:3000])
             refs["lam8"][n], refs["maps8"][n] = ucb_lambda(cal[3000:], scale, bias), (scale, bias)
     return refs
+
+
+def static_scores(dataset, regime, seed, base, names, fr):
+    # the cost-aware score of pilot B3 (hist_clean_cost, b3_scores.py): one logistic regression per exit on the
+    # statistics of the exits computed so far, trained on the 5,000 clean val rows of the network (no row of any stream
+    # or calibration pool, no audit), with the exit rule proportional to the remaining cost. Returns the scores of the
+    # first eight exits on the stream pool and on the calibration pool of every domain.
+    sys.path.insert(0, os.path.join(HERE, "..", "pilots", "B3_meccanismo"))
+    from b3_scores import agreement, cost_aware, feature_sets, fit_models, predict_scores
+    val = np.load(os.path.join(run_dir(dataset, regime, seed), "preds", "val_logits.npy"))
+    models = fit_models(feature_sets(val)["hist"], agreement(val), np.arange(len(val)))
+
+    def score(logits):
+        return cost_aware(predict_scores(models, feature_sets(logits)["hist"]), fr)[:, :8].astype(np.float32)
+
+    return {n: score(base["logits"][n]) for n in names}, {n: score(base["cal"][n]) for n in names}
 
 
 def windows_of(args, segs):
@@ -228,13 +262,18 @@ def one_job(job):
             names.append(n)
     base = load_domains(dataset, regime, seed, names)
     refs = references(base, names)
+    if any(m.split("@")[0] in STATIC for m in args.methods):
+        refs["h_pool"], refs["h_cal"] = static_scores(dataset, regime, seed, base, names, fr)
+        refs["lam1h"] = ucb_lambda(base["cal"]["clean"], scores=refs["h_cal"]["clean"])
+        refs["lam2h"] = {n: ucb_lambda(base["cal"][n], scores=refs["h_cal"][n]) for n in names}
     stream = Stream(segs, args.reps, seed=args.seed)
     t_shift = segs[0][1] if len(segs) > 1 else None
     key = {"dataset": dataset, "regime": regime, "seed": seed, "domain": q, "stream": args.stream}
     summary, events = [], []
     for m in args.methods:
         spec, gamma = method_spec(m, args, refs, segs)
-        out, ev = simulate(stream, base, fr, dataset, spec, refs["lam1"], args.pi, gamma, seed=args.seed + 1)
+        out, ev = simulate(stream, base, fr, dataset, spec, spec.get("lam_init", refs["lam1"]), args.pi, gamma,
+                           seed=args.seed + 1)
         for row in summarize(out, windows_of(args, segs), t_shift):
             summary.append({**key, "method": m, "gamma": gamma, "pi": args.pi, **row})
         events += [{**key, "method": m, **e} for e in ev]
@@ -247,8 +286,11 @@ def one_job(job):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         pd.DataFrame(rows).to_csv(path + ".tmp", index=False)
         os.replace(path + ".tmp", path)
-    refs_row = {**key, "lam1": refs["lam1"], **{f"lam2_{n}": v for n, v in refs["lam2"].items()},
+    refs_row = {**key, "t_switch": stream.t_switch, "lam1": refs["lam1"],
+                **{f"lam2_{n}": v for n, v in refs["lam2"].items()},
                 **{f"lam8_{n}": v for n, v in refs["lam8"].items()}}
+    if "lam1h" in refs:
+        refs_row.update({"lam1h": refs["lam1h"], **{f"lam2h_{n}": v for n, v in refs["lam2h"].items()}})
     path = os.path.join(args.out, "refs", f"{name}.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
@@ -280,6 +322,8 @@ def main():
     parser.add_argument("--guard-kappa", type=float, default=None,
                         help="threshold in total variation of the guard of M7wg (entry C.21), one per dataset")
     parser.add_argument("--guard-window", type=int, default=1000)
+    parser.add_argument("--start-kappa", type=float, default=None,
+                        help="threshold in total variation that starts the phase of M7wgd (trigger_calibrate.py)")
     parser.add_argument("--k-refit", type=int, default=5000)
     parser.add_argument("--kappa", type=float, default=0.03)
     parser.add_argument("--window", type=int, default=1000)

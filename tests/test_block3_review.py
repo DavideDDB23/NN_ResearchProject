@@ -104,6 +104,14 @@ def test_bootstraps_on_synthetic_data():
     cube, clean = rng.uniform(0.1, 0.3, size=(4, 3, 15, 5)), rng.uniform(0.4, 0.6, size=(4, 3, 5))
     lo, hi = iv.hierarchical_bootstrap(cube, clean, rng, 200)
     assert lo < cube.mean() / clean.mean() < hi
+    # corruptions are crossed with the networks: when every network has the same corruption effects, the interval
+    # must be as wide as the bootstrap of the mean over the 15 corruptions (redrawing the corruptions for every
+    # network, as before 4 December 2026, made it about sqrt(12) times narrower)
+    effects = rng.uniform(0.1, 0.9, size=15)
+    shared = np.broadcast_to(effects[None, None, :, None], (4, 3, 15, 5)).copy()
+    lo, hi = iv.hierarchical_bootstrap(shared, np.ones((4, 3, 5)), rng, 2000)
+    ref = np.percentile([effects[rng.integers(0, 15, size=15)].mean() for _ in range(2000)], [2.5, 97.5])
+    assert 0.8 < (hi - lo) / (ref[1] - ref[0]) < 1.25
     # week 4 test: 15 corruptions x 3 severities, the cases of 8 corruptions recover a quarter
     g = pd.DataFrame({"corruption": np.repeat(np.arange(15), 3), "rec": np.repeat(np.arange(15) < 8, 3) * 0.5})
     lo, hi = iv.corruption_bootstrap(g, rng, 500)

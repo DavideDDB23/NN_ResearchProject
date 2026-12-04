@@ -232,7 +232,7 @@ scripts are in `scripts/6_block3_review/` and write to `outputs/block3_review/` 
   - The only setting that passes the week 4 criterion (0.53) has a 95% interval from 0.36 to 0.71.
 - **The split of the drop depends on the order.** The shift at the clean λ is 61% of the drop on CIFAR10 in the order
   of the README and 71% in the other order (85% and 88% on CIFAR100).
-- **Intervals.** At severity 3 the share of the clean savings left is 0.59 (0.56 to 0.62) on CIFAR10 and 0.53 (0.50
+- **Intervals** (too narrow: corrected on 4 December 2026, see the last section). At severity 3 the share of the clean savings left is 0.59 (0.56 to 0.62) on CIFAR10 and 0.53 (0.50
   to 0.56) on CIFAR100. On CIFAR10 it goes from 0.41 for glass blur to 0.95 for brightness.
 - **The controller bound is correct and loose.**
   - It holds against five adversaries, three of them adaptive, and it fails, as it must, when the adversary sees the
@@ -276,3 +276,113 @@ are in the README, section "Week 4 test on the adaptation".
     independent script.
   - Three predictions were written before the job ended, and all held: the gain of the new networks within 0.010
     of seed 0, no new setting passing the criterion, M8b not above ε more often than M2.
+
+## External review and fixes (4 December 2026, working tree after `aecb582`)
+
+An external review (another model, given the whole repository) found three bugs, checked again here on the code and
+on the outputs before any fix. The fixes are in the working tree; the old outputs stay untouched and the new ones go
+to new folders.
+
+- **The bootstrap of the share of clean savings left was about three times too narrow.**
+  `scripts/6_block3_review/intervals.py` drew the corruptions and the splits again for every network, as if they
+  were nested in it, while every network sees the same 15 corruptions and 5 splits. Now one draw is shared by all
+  the networks of a replicate (`outputs/block3_review_v2/`). At severity 3 the share left is 0.59 (0.52 to 0.67) on
+  CIFAR10 and 0.53 (0.44 to 0.62) on CIFAR100, instead of (0.56 to 0.62) and (0.50 to 0.56); the point estimates do
+  not change. The update sent to the professor on 23 November gives the old intervals.
+- **The online simulator measured adapted methods on images used to fit their maps.**
+  `outputs/fable_review/fase_c/sim.py` drew the whole stream, with replacement, from one pool of 5,000 images: after a
+  phase that fits the maps on about 3,000 rows, about half of the later draws were images seen in the fit, and the
+  holdout of the restart took every fourth row in order of arrival, so the same image could be on both sides. On
+  CIFAR100 (seed 0, severity 3, last 10,000 inputs) M7f saved 0.152 against 0.146 of M8c, the same controller with
+  maps fitted on disjoint calibration rows; on joint_sd it was ahead by 0.004 with a lower risk. Now the test images
+  are split into calibration (4,000), adaptation (3,000) and evaluation (3,000) pools, the stream moves to the
+  evaluation pool at 25,000 (20,000 for the mixed corruptions), and the holdout is a fixed quarter of the images
+  (`outputs/fable_review/fase_c_v3/SPEC.md`). The jobs run again in `outputs/fable_review/fase_c_v3/`.
+- **The simulator clipped lambda at 1**, unlike `src/eesavings/controller.py` and the proof of
+  `docs/controller_bound.md`: with the clip the long-run bound does not hold (on a stream of very confident wrong
+  early exits the risk is 0.76 against a bound of 0.22, `tests/test_fase_c_sim.py`). In the main job lambda went
+  above 0.99 in only 0.7% of the runs of M4, so the averages hardly change; it mattered in pathological runs such as
+  M7w without the guard on mixed corruptions (risk 0.09 with lambda stuck at 0.9986). The clip is removed, and the
+  downward jumps of lambda of M8c and of the guard of M7wg now enter the bound in `c_read.py`.
+- **Also found by the review and confirmed:** the update of 23 November presents CIFAR-10.1, the 4 extra corruptions
+  and the latency as future work, while they had been run on 15 November (with negative results for the maps on
+  CIFAR-10.1 and for the latency); it does not say that M7 starts its phase with an oracle trigger; and "the maps
+  improve the net savings on the first online streams" is too strong (−0.003 on CIFAR10 at severity 3 over the
+  30,000 inputs after the shift). The comparison of the online controller with M2 was not at equal risk (M4 uses the
+  whole budget, M2 stops at 0.042 to 0.044).
+- **Not confirmed:** the review said that Schirmer et al. (NeurIPS 2025) was missing from the project; it is in
+  `HANDOFF.md` (line 141), though not in the later documents.
+
+### Rerun of the online jobs without the reuse of images (4 December 2026, `outputs/fable_review/fase_c_v3/`)
+
+Same grid as before (main: 24 networks, 15 corruptions at severity 3 and 5, 10 repetitions; confirm: the 4 extra
+corruptions; variants and guard: the 8 networks of seed 0 at severity 3, 6 repetitions), with the three fixes above.
+Readings: `read_main_M7.txt`, `read_main_M7w.txt`, `read_confirm_M7w.txt`, `read_variants.txt` and `read_extra.txt`
+in that folder (`c_read.py`, `c_variants_read.py`, `v3_read_extra.py`); the old folders read in the same way are in
+`read_old_main_M7.txt` and `read_old_variants.txt`. All the numbers below are net savings in the last 10,000 inputs
+of the stream (all on the evaluation pool), mean over cases, with a two-way bootstrap over networks and corruptions.
+
+- **Every fit of M7 and M7w ends before the stream moves to the evaluation pool** (median 8,100 inputs after the
+  shift on CIFAR10, 5,400 on CIFAR100), so their maps never see the images measured in the last 10,000 inputs.
+  Between the fit and input 25,000 the stream still draws from the adaptation pool (about 23% of the 30,000 inputs
+  after the shift on CIFAR10 and 32% on CIFAR100), so the numbers over the whole post-shift segment and the payback
+  still favour the adapted methods slightly.
+- **The adapted maps still beat the controller alone, by a bit less than before.** M7w − M4: +0.033 [0.025, 0.043] and
+  +0.044 [0.029, 0.065] on CIFAR10 at severity 3 and 5, +0.012 [0.009, 0.015] and +0.021 [0.013, 0.033] on CIFAR100,
+  at the same risk (0.049 to 0.051 against 0.050); positive in 92% to 99% of the cases. M7 − M4: +0.028, +0.038,
+  +0.007 and +0.017, against +0.032, +0.042, +0.012 and +0.020 with the reuse: 0.003 to 0.005 lower, almost half on
+  CIFAR100 at severity 3 (the pools also changed size, so not all of the difference is the reuse). The 4 extra corruptions give M7w − M4 +0.026,
+  +0.038, +0.007 and +0.014, all above zero.
+- **M7w is as good as the oracle maps.** M7w − M8c (maps fitted on 3,000 calibration rows of the new domain, same
+  controller): +0.002 [0.000, 0.003], +0.001 [−0.000, +0.002], −0.002 [−0.004, −0.001] and −0.000 [−0.001, +0.001].
+  The old warning sign (M7f above M8c) is gone.
+- **The gain is largest for joint_sd** (M7w − M4 +0.047 and +0.065 on CIFAR10), smallest for disjoint.
+- **Over the whole stream adaptation is close to break-even**, even with the slight advantage above. Over the 30,000
+  inputs after the shift the net gain of M7w over M4 is 0.000, +0.017, +0.002 and +0.012 (M7: −0.004, +0.012, −0.001,
+  +0.008; before the fix −0.003, +0.014, +0.003, +0.010). M7w pays back its phase by the end of the stream in 48%,
+  67%, 57% and 73% of the cases, with a median of 14,400 to 20,800 inputs after the shift for those that do. On the
+  extra corruptions: −0.010, +0.006, −0.003 and +0.002.
+- **M4 against M2 is still not at equal risk.** M4 − M2: −0.003 [−0.007, +0.001], +0.002 [−0.002, +0.006], +0.005
+  [0.002, 0.007] and +0.006 [0.004, 0.008], with risk 0.050 against 0.041 to 0.044.
+- **The bound holds in every run** for M4, M7, M7w and M8c (mean risk over the 40,000 inputs 0.055 and 0.054 on
+  CIFAR10, 0.049 and 0.048 on CIFAR100). Without the clip lambda never goes above 1 in the main job (largest mean over
+  a window 0.9986); it does in 0.3% of the repetitions of M7w without the guard in the last segment of the mixed
+  stream on CIFAR100.
+- **Variants (seed 0, severity 3).** M7f +0.039 and +0.014 (before +0.041 and +0.020), M7 +0.033 and +0.007, M7c
+  +0.017 and +0.002, M5 +0.011 (interval across zero) and −0.004, M7t +0.008 and +0.000, M6 −0.001 and −0.030. M5 on
+  CIFAR10, M6, M7c and M7t still fit after the stream moves to the evaluation pool in 30% to 100% of their fits (M6
+  always), so part of the reuse is left in their numbers: they are upper bounds, and they stay below M7 anyway. Over
+  the stream M7f loses 0.021 and 0.010 against M4.
+- **The guard of M7wg works as before.** No false alarm on the jump stream in 359 of 360 runs on CIFAR10 and in all
+  360 on CIFAR100. When the stream goes back to clean it fires in 95% and 100% of the runs, a median of 350 and 496
+  inputs later, and the risk in the first 5,000 clean inputs is 0.043 and 0.054 (M7w 0.073 and 0.115, M4 0.038 and
+  0.047); with mixed corruptions it fires in every run, 308 and 258 inputs after the change. But over the whole
+  return and mixed streams M7wg saves less than M4 (0.423 against 0.434 and 0.348 against 0.362 on CIFAR10; 0.191
+  against 0.194 and 0.152 against 0.156 on CIFAR100): when the domain lasts 10,000 to 15,000 inputs the phase does not
+  pay back.
+
+### Two more checks on the online part (4 December 2026, `outputs/fable_review/fase_c_v3/`, SPEC.md)
+
+Design and predictions were written in `SPEC.md` before the runs; the outcome against them is there too. Jump stream on
+the 24 networks, 15 corruptions at severity 3 and 5, 10 repetitions, on the same draws as `main` (M4 rerun gives the
+same numbers to the last digit); return and mixed streams on the seed 0 networks. Reading: `read_extra_checks.txt`.
+Values for CIFAR10 and CIFAR100 at severity 3 and 5, in this order.
+
+- **The oracle trigger was not a material advantage.** M7wgd is M7wg with the phase started by a label-free detector:
+  the moving average of the exit-1 probabilities moves more than κ in total variation from its mean on the clean
+  calibration rows, with κ chosen on clean streams only (0.08 and 0.10, at most 1% false alarms). It starts the phase
+  in 98% to 100% of the runs and never before the shift, a median of 215 to 390 inputs after it; it is late or never
+  starts mostly on brightness and jpeg. Over the 30,000 inputs after the shift M7wgd − M7w is between −0.0002 and
+  +0.0001; in the last 10,000 inputs −0.005 [−0.017, +0.000] on CIFAR10 at severity 3 and 0.000 elsewhere. On the
+  return and mixed streams it behaves as M7wg. The online method can be fully label-free without losing savings.
+- **A static cost-aware exit rule gains about as much as the adaptation, at no cost.** M4h is the controller on the
+  score of pilot B3 (`hist_clean_cost`: one logistic regression per exit on the statistics of the exits computed so
+  far, trained on the clean val rows of the network, with the exit rule proportional to the remaining cost). M4h − M4:
+  +0.006 and +0.020 on clean data; +0.009 [0.001, 0.018], +0.009 [−0.001, +0.021], +0.015 [0.011, 0.018] and +0.014
+  [0.011, 0.017] in the last 10,000 shifted inputs, at the same risk. Over the 30,000 inputs after the shift M4h −
+  M7w is +0.007 [−0.003, +0.017], −0.009 [−0.028, +0.006], +0.014 [0.007, 0.019] and +0.004 [−0.008, +0.013]: the
+  adaptation phase does not beat a change of exit rule that costs nothing (and this segment still favours the adapted
+  methods slightly, see above), except in the long run on CIFAR10 (in the last 10,000 inputs M7w is ahead by 0.025
+  and 0.036 there). By corruption M4h wins on brightness, jpeg and snow and loses on contrast, impulse noise and fog.
+  The two are orthogonal and were not combined.
+- **The guarantee holds for both**: the mean risk over the 40,000 inputs is under the bound in every run.

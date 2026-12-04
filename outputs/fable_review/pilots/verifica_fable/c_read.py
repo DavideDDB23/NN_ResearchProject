@@ -184,7 +184,10 @@ def main():
         print("\n5. Guarantee: mean risk over the whole stream, per repetition, against the bound (delta 0.1)")
         ev = latest(load("events"))
         T = t0 + t1
-        fits = ev[ev.kind == "fit"] if "kind" in ev else ev.iloc[:0]
+        # every downward jump of lambda enters the bound: the restart after a fit, the swap of M8c and the guard of
+        # M7wg (the last two are logged with lam_before and lam_after since 4 December 2026; older event files have
+        # no values for them and add nothing)
+        fits = ev[ev.kind.isin(["fit", "swap", "guard_fire"])] if "kind" in ev else ev.iloc[:0]
         a["restart"] = 0.0
         if len(fits):
             fits = fits.assign(drop=np.maximum(0, fits.lam_before - fits.lam_after))

@@ -1,0 +1,121 @@
+['outputs/fable_review/fase_c/variants_v2']: 8 networks, 15 domains, methods ['M4', 'M5', 'M6', 'M7', 'M7f', 'M7c', 'M7t']
+   repetitions by dataset and method: {('cifar10', 'M4'): 6, ('cifar10', 'M5'): 6, ('cifar10', 'M6'): 6, ('cifar10', 'M7'): 6, ('cifar10', 'M7c'): 6, ('cifar10', 'M7f'): 6, ('cifar10', 'M7t'): 6, ('cifar100', 'M4'): 4, ('cifar100', 'M5'): 4, ('cifar100', 'M7'): 4, ('cifar100', 'M7c'): 4, ('cifar100', 'M7f'): 4, ('cifar100', 'M7t'): 4}
+   folder of each method: {'M4 cifar10': 'variants_v2', 'M4 cifar100': 'variants_v2', 'M5 cifar10': 'variants_v2', 'M5 cifar100': 'variants_v2', 'M6 cifar10': 'variants_v2', 'M7 cifar10': 'variants_v2', 'M7 cifar100': 'variants_v2', 'M7c cifar10': 'variants_v2', 'M7c cifar100': 'variants_v2', 'M7f cifar10': 'variants_v2', 'M7f cifar100': 'variants_v2', 'M7t cifar10': 'variants_v2', 'M7t cifar100': 'variants_v2'}
+
+1. By window (means over networks, corruptions, repetitions)
+
+   net
+ window              pre  post_0_1k  post_1k_5k  post_5k_10k  post_10k_20k  post_last_10k  post_all
+dataset  method                                                                                   
+cifar10  M4      0.5112     0.3766      0.3474       0.3209        0.3070         0.3015    0.3152
+         M5      0.5112     0.3766      0.3474       0.3217        0.3178         0.3171    0.3241
+         M6      0.5112     0.2955      0.2726       0.2519        0.2460         0.3043    0.2716
+         M7      0.5112     0.2955      0.2726       0.2734        0.3324         0.3361    0.3146
+         M7f     0.5112    -0.0012      0.0836       0.3416        0.3435         0.3427    0.2968
+         M7c     0.5097     0.3813      0.3593       0.3274        0.3218         0.3229    0.3301
+         M7t     0.5112     0.3764      0.3408       0.3035        0.3062         0.3132    0.3150
+cifar100 M4      0.2304     0.1404      0.1351       0.1322        0.1303         0.1316    0.1320
+         M5      0.2304     0.1404      0.1350       0.1271        0.1290         0.1338    0.1315
+         M7      0.2304     0.1070      0.1051       0.1311        0.1411         0.1444    0.1346
+         M7f     0.2304    -0.0108      0.0267       0.1478        0.1495         0.1519    0.1283
+         M7c     0.1953     0.1374      0.1293       0.1230        0.1320         0.1388    0.1326
+         M7t     0.2304     0.1404      0.1347       0.1303        0.1298         0.1324    0.1318
+
+   risk
+ window              pre  post_0_1k  post_1k_5k  post_5k_10k  post_10k_20k  post_last_10k  post_all
+dataset  method                                                                                   
+cifar10  M4      0.0474     0.0965      0.0754       0.0593        0.0525         0.0498    0.0572
+         M5      0.0474     0.0965      0.0754       0.0591        0.0515         0.0492    0.0567
+         M6      0.0474     0.0961      0.0743       0.0581        0.0523         0.0497    0.0568
+         M7      0.0474     0.0961      0.0743       0.0561        0.0493         0.0490    0.0552
+         M7f     0.0474     0.0962      0.0696       0.0486        0.0497         0.0493    0.0536
+         M7c     0.0510     0.1008      0.0831       0.0532        0.0497         0.0501    0.0566
+         M7t     0.0474     0.0965      0.0753       0.0586        0.0517         0.0494    0.0567
+cifar100 M4      0.0456     0.0603      0.0556       0.0518        0.0505         0.0511    0.0519
+         M5      0.0456     0.0603      0.0556       0.0470        0.0458         0.0488    0.0488
+         M7      0.0456     0.0601      0.0559       0.0470        0.0483         0.0509    0.0503
+         M7f     0.0456     0.0599      0.0545       0.0480        0.0496         0.0514    0.0509
+         M7c     0.0371     0.0612      0.0549       0.0417        0.0486         0.0547    0.0507
+         M7t     0.0456     0.0603      0.0556       0.0515        0.0497         0.0509    0.0515
+
+   audit
+ window              pre  post_0_1k  post_1k_5k  post_5k_10k  post_10k_20k  post_last_10k  post_all
+dataset  method                                                                                   
+cifar10  M4      0.0458     0.0378      0.0359       0.0336        0.0331         0.0333    0.0338
+         M5      0.0458     0.0378      0.0359       0.0342        0.0377         0.0396    0.0375
+         M6      0.0458     0.1911      0.1819       0.1700        0.1614         0.0774    0.1385
+         M7      0.0458     0.1911      0.1819       0.1409        0.0431         0.0385    0.0813
+         M7f     0.0458     0.7625      0.5565       0.0359        0.0365         0.0371    0.1301
+         M7c     0.0468     0.0397      0.0390       0.0382        0.0392         0.0402    0.0394
+         M7t     0.0458     0.0382      0.0501       0.0709        0.0570         0.0486    0.0549
+cifar100 M4      0.0294     0.0175      0.0193       0.0175        0.0183         0.0180    0.0182
+         M5      0.0294     0.0175      0.0194       0.0185        0.0197         0.0199    0.0195
+         M7      0.0294     0.0983      0.0941       0.0305        0.0201         0.0200    0.0343
+         M7f     0.0294     0.3889      0.2903       0.0184        0.0195         0.0193    0.0677
+         M7c     0.0272     0.0169      0.0188       0.0183        0.0206         0.0211    0.0200
+         M7t     0.0294     0.0175      0.0204       0.0217        0.0207         0.0191    0.0202
+
+   worst window of 1,000 inputs after the shift
+ method        M4      M5      M6      M7     M7f     M7c     M7t
+dataset                                                         
+cifar10   0.1097  0.1094  0.1071  0.1069  0.1071  0.1175  0.1096
+cifar100  0.0829  0.0834     NaN  0.0825  0.0828  0.0942  0.0829
+
+2. Last 10,000 inputs: gain over M4, paired; fraction recovered (S_0 = M4 before the shift)
+   cifar10: S_0 0.5112, S_1 (M4) 0.3015, drop 0.2097
+      M5   S_2 0.3171, gain +0.0156 [-0.0018, +0.0379], fraction recovered 0.074
+      M6   S_2 0.3043, gain +0.0029 [-0.0154, +0.0211], fraction recovered 0.014
+      M7   S_2 0.3361, gain +0.0346 [+0.0206, +0.0514], fraction recovered 0.165
+      M7f  S_2 0.3427, gain +0.0413 [+0.0300, +0.0547], fraction recovered 0.197
+      M7c  S_2 0.3229, gain +0.0214 [+0.0053, +0.0403], fraction recovered 0.102
+      M7t  S_2 0.3132, gain +0.0117 [+0.0011, +0.0236], fraction recovered 0.056
+      M5 recovers 0.45 of what M7 recovers
+      M6 recovers 0.08 of what M7 recovers
+      M7f recovers 1.19 of what M7 recovers
+      M7c recovers 0.62 of what M7 recovers
+      M7t recovers 0.34 of what M7 recovers
+   cifar100: S_0 0.2304, S_1 (M4) 0.1316, drop 0.0988
+      M5   S_2 0.1338, gain +0.0022 [-0.0032, +0.0085], fraction recovered 0.022
+      M7   S_2 0.1444, gain +0.0128 [+0.0079, +0.0179], fraction recovered 0.129
+      M7f  S_2 0.1519, gain +0.0203 [+0.0164, +0.0241], fraction recovered 0.206
+      M7c  S_2 0.1388, gain +0.0072 [+0.0025, +0.0118], fraction recovered 0.073
+      M7t  S_2 0.1324, gain +0.0008 [-0.0006, +0.0026], fraction recovered 0.008
+      M5 recovers 0.17 of what M7 recovers
+      M7f recovers 1.59 of what M7 recovers
+      M7c recovers 0.56 of what M7 recovers
+      M7t recovers 0.06 of what M7 recovers
+
+3. The adaptation (events): start and end of the phase, rows, audits, training, restart of lambda
+                 t_start  since_shift  phase_length  n_rows  n_audit  n_observed  train_fwd  lam_before  lam_after
+dataset  method                                                                                                   
+cifar10  M5      10000.0      14568.8       14568.8  3000.0      0.0      4522.2        0.4         0.9        0.7
+         M6      10000.0      22623.6       22623.6  3000.0   3000.0     10606.9        0.5         0.9        0.9
+         M7      10000.0       8918.2        8918.2  3000.0   1232.2      3999.0        0.4         0.9        0.8
+         M7c         NaN      -2292.7           NaN   750.2    269.9      1000.0        0.1         0.9        0.7
+         M7f     10000.0       3998.0        3998.0  3000.0   2212.8      3999.0        0.4         0.9        0.8
+         M7t     17445.4      14917.5        7472.1  3000.0    868.4      3999.0        0.4         0.9        0.8
+cifar100 M5      10000.0       6579.4        6579.4  3000.0      0.0      4127.4       11.0         0.8        0.7
+         M7      10000.0       5644.3        5644.3  3000.0    409.9      3999.0       10.8         0.9        0.7
+         M7c         NaN      -5001.0           NaN  1742.8    108.5      2323.2        4.9         0.8        0.8
+         M7f     10000.0       3998.0        3998.0  3000.0   1148.9      3999.0       10.9         0.8        0.7
+         M7t     18479.9      13403.8        4923.9  3000.0    231.3      3999.0       12.1         0.9        0.6
+   fits per (network, corruption): {('cifar10', 'M5'): 0.92, ('cifar10', 'M6'): 0.84, ('cifar10', 'M7'): 1.0, ('cifar10', 'M7c'): 7.46, ('cifar10', 'M7f'): 1.0, ('cifar10', 'M7t'): 0.57, ('cifar100', 'M5'): 1.0, ('cifar100', 'M7'): 1.0, ('cifar100', 'M7c'): 8.0, ('cifar100', 'M7f'): 1.0, ('cifar100', 'M7t'): 0.2}
+   M7t: share of repetitions where the trigger fired, by dataset: {'cifar10': 0.628, 'cifar100': 0.204}
+   M7t: phases started before the shift (false alarms on clean data): 0
+
+4. Payback against M4 (break-even of the cumulative net compute since the shift)
+                  median  share_paid  net_gain_over_stream
+dataset  method                                           
+cifar10  M5      15850.0       0.600                 0.009
+         M6          inf       0.000                -0.044
+         M7          inf       0.400                -0.001
+         M7f         inf       0.267                -0.018
+         M7c     11400.0       0.733                 0.015
+         M7t         inf       0.300                -0.000
+cifar100 M5          inf       0.483                -0.001
+         M7      27200.0       0.567                 0.003
+         M7f         inf       0.333                -0.004
+         M7c     27200.0       0.567                 0.001
+         M7t         inf       0.083                -0.000
+
+5. M3: when the monitor falls back (inputs after the shift), and the share that never falls back

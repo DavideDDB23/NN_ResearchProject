@@ -101,15 +101,20 @@ def bootstrap_share(df, dataset, sev, eps, rng, n_boot=1000):
 
 def hierarchical_bootstrap(cube, clean, rng, n_boot=1000):
     # cube (regimes, seeds, corruptions, splits) of M2 savings, clean (regimes, seeds, splits): 95% interval of
-    # sum of the M2 means / sum of the clean means
+    # sum of the M2 means / sum of the clean means.
+    # Corruptions and splits are crossed with the networks (every network sees the same 15 corruptions and the same
+    # 5 splits), so each replicate draws them once and shares the draw across all the networks; the seeds are drawn
+    # inside each regime. Until 4 December 2026 the corruptions and the splits were drawn again for every network,
+    # as if they were nested in it: since most of the variance is between corruptions, that made the interval about
+    # three times too narrow (external review of 4 December 2026).
     n_seeds, n_corrs, n_splits = cube.shape[1:]
     out = []
     for _ in range(n_boot):
+        cs = rng.integers(0, n_corrs, size=n_corrs)
+        sp = rng.integers(0, n_splits, size=n_splits)
         num, den = 0.0, 0.0
         for r in range(cube.shape[0]):
             for s in rng.integers(0, n_seeds, size=n_seeds):
-                cs = rng.integers(0, n_corrs, size=n_corrs)
-                sp = rng.integers(0, n_splits, size=n_splits)
                 num += cube[r, s][np.ix_(cs, sp)].mean()
                 den += clean[r, s][sp].mean()
         out.append(num / den)

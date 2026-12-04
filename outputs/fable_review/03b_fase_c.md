@@ -6,6 +6,19 @@ quaderno (`outputs/fable_review/quaderno.md`, voci da C.01 a C.22). Ha orchestra
 i due blocchi del Mac del pomeriggio. Nulla è stato committato e nessun file della repository fuori da
 `outputs/fable_review/` è stato toccato.
 
+> **Nota del 4 dicembre 2026.** I numeri di questo checkpoint vengono dal simulatore con il riuso delle immagini
+> (stream da un solo pool di 5.000 immagini, holdout per posizione) e con λ tagliata a 1: vedi `docs/findings.md`,
+> sezione "External review and fixes". Il testo qui sotto resta com'era. Rifatti senza riuso in `fase_c_v3/`
+> (`SPEC.md`, letture `read_*.txt`): negli ultimi 10.000 input M7w − M4 vale +0,033, +0,044, +0,012 e +0,021
+> (CIFAR10 a severity 3 e 5, poi CIFAR100), M7 − M4 +0,028, +0,038, +0,007 e +0,017 (qui sotto +0,032, +0,042, +0,012
+> e +0,020), M7w − M8c tra −0,002 e +0,002. Sui 30.000 input dopo lo shift il netto di M7w su M4 è 0,000, +0,017,
+> +0,002 e +0,012, ancora un po' a favore di M7w (tra il fit e l'input 25.000 lo stream pesca dalle immagini del
+> fit). Le conclusioni qualitative restano; il guadagno di M7 su CIFAR100 a severity 3 era quasi doppio.
+> M5, M6, M7c e M7t fittano ancora in parte dopo il cambio di pool: i loro numeri sono limiti superiori.
+> Due controlli in più (`fase_c_v3/SPEC.md`): con la fase avviata da un rilevatore senza label invece del trigger
+> oracolo (M7wgd) i savings restano gli stessi; una regola di uscita consapevole del costo, statica e a costo zero
+> (M4h), guadagna su M4 da +0,006 a +0,020 e sui 30.000 input dopo lo shift pareggia o batte M7w.
+
 ## Cose da decidere
 
 1. **La fase di adattamento da usare.** Proporrei M7w, con la protezione della decisione 2 (insieme: M7wg): fase con

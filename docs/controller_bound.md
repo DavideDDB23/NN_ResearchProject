@@ -1,9 +1,6 @@
 # Long-run bound for the threshold controller with random audits
 
-This note proves the guarantee of the controller in the project document (section "Garanzie"). It is an
-adaptation of Theorem 5.1 of Kiyani et al. 2026 and of section 5.1 of Gibbs et al. 2026 to an early exit
-network with one shared threshold, not a new result. The code is `src/eesavings/controller.py`. The bound is
-checked numerically in `tests/test_controller.py`.
+This note proves the long-run guarantee of the online threshold controller with random audits (`src/eesavings/controller.py`). It is an adaptation of Theorem 5.1 of Kiyani et al. 2026 and of Section 5.1 of Gibbs et al. 2026 to an early-exit network with one shared threshold.
 
 ## Setting
 
@@ -102,8 +99,8 @@ This holds on every sample path, whatever the stream.
 ## Remarks
 
 - **Size of the terms.** With $\pi = 0.05$ and $\delta = 0.1$ the square root term is about 0.030 after 100,000
-  inputs and 0.009 after a million, the values written in the project document. Freedman is needed: Azuma's
-  inequality would give a term of order $1/(\pi\sqrt T)$ instead of $1/\sqrt{\pi T}$.
+  inputs and 0.009 after a million. Freedman is needed: Azuma's inequality would give a term of order $1/(\pi\sqrt T)$
+  instead of $1/\sqrt{\pi T}$.
 - **What the bound does not say.**
   - It bounds the long-run mean of the disagreements, not the risk at a given time.
   - After a shift the risk can stay above $\varepsilon$ until $\lambda$ has climbed, for about

@@ -64,7 +64,7 @@ def phase_loss(phase, logits, y):
 
 
 def phase_parameters(model, phase):
-    # parameters updated in each phase (the confidence units get no gradient here: they are fitted later)
+    # parameters updated in each phase (the unused confidence units get no gradient here)
     if phase == "backbone":
         return model.backbone_parameters()
     if phase == "heads":

@@ -1,4 +1,4 @@
-# Threshold controller with random audits (project document, section "Garanzie"; proof in docs/controller_bound.md).
+# Threshold controller with random audits (proof in docs/controller_bound.md).
 # After every input the shared threshold moves up when an audit finds a disagreement with exit 9 and slightly
 # down otherwise:
 #   lambda_{t+1} = max(0, lambda_t + gamma * (B_t * z_t / pi_t - eps))

@@ -83,7 +83,6 @@ class PooledHead(nn.Module):
 class MultiExitResNet20(nn.Module):
     def __init__(self, num_classes):
         super().__init__()
-        self.num_classes = num_classes
         self.conv1 = nn.Conv2d(3, 16, kernel_size=3, stride=1, padding=1, bias=False)
         self.bn1 = nn.BatchNorm2d(16)
         self.layer1 = nn.ModuleList([BasicBlock(16, 16), BasicBlock(16, 16), BasicBlock(16, 16)])
@@ -133,7 +132,7 @@ class MultiExitResNet20(nn.Module):
         return list(self.heads.parameters())
 
     def freeze_backbone(self):
-        # used in phase 3: no gradient for the backbone and its BatchNorm statistics stay fixed
+        # used in the "heads" phase (disjoint regime): no gradient for the backbone and its BatchNorm statistics stay fixed
         self.backbone_frozen = True
         for p in self.backbone_parameters():
             p.requires_grad = False
@@ -184,3 +183,34 @@ def exit_costs(model):
         costs.append(cost)
     full_cost = sum(block_macs) + fc_macs
     return costs, full_cost
+
+
+def default_device():
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def predict(model, images, dataset, device, batch_size=1000, return_features=False):
+    # images: uint8 (N, 32, 32, 3). Returns logits (N, 9, C) float32, confidences (N, 9) float32
+    # and, if asked, the concatenated pooled-head features (N, 4352) float32 (exits 1..8).
+    from eesavings.data import to_tensor_batch
+
+    model.eval()
+    logits, confs, feats = [], [], []
+    with torch.no_grad():
+        for i in range(0, len(images), batch_size):
+            x = to_tensor_batch(images[i:i + batch_size], dataset).to(device)
+            if return_features:
+                z, c, f = model(x, return_features=True)
+                feats.append(torch.cat(f, dim=1).cpu())
+            else:
+                z, c = model(x)
+            logits.append(z.cpu())
+            confs.append(c.cpu())
+    out = [torch.cat(logits).numpy(), torch.cat(confs).numpy()]
+    if return_features:
+        out.append(torch.cat(feats).numpy())
+    return tuple(out)

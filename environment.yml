@@ -11,7 +11,7 @@ dependencies:
       - scipy
       - pandas
       - matplotlib
-      - pytest
       - scikit-learn>=1.8
       - gdown
+      - pytest
       - -e .

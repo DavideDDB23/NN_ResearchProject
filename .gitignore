@@ -1,55 +1,19 @@
-# data, results and external code stay out of git
-# (the leading / means only the folders in the repository root, not src/eesavings/data/)
+# Data, external repos, generated pipeline outputs and archival documents stay out of git
 /data/
+/outputs/
+/documenti/
 /third_party/
-/checkpoints/
 
-# results stay out of git, except Claude's working folder outputs/fable_review/ (pilots, online streams, phase D,
-# lab notebook and reports), which was lost with the old Mac on 26 November 2026 because it was ignored.
-# Inside it the heavy parts stay out: caches, trial runs, downloaded data, logs and zip files.
-/outputs/*
-!/outputs/fable_review/
-/outputs/fable_review/**/cache*/
-/outputs/fable_review/**/smoke/
-/outputs/fable_review/fase_d/data/
-/outputs/fable_review/**/*.log
-/outputs/fable_review/**/*.zip
-# per-case results of the pilots and of the online streams (about 150 MB, rebuilt by the scripts): only the small
-# summary tables and the figures go in git
-/outputs/fable_review/fase_c/*/summary/
-/outputs/fable_review/fase_c/*/events/
-/outputs/fable_review/fase_c/*/refs/
-/outputs/fable_review/fase_c/*/curves/
-/outputs/fable_review/fase_c_v3/*/summary/
-/outputs/fable_review/fase_c_v3/*/events/
-/outputs/fable_review/fase_c_v3/*/refs/
-/outputs/fable_review/fase_c_v3/*/curves/
-# the first version of the exploration report, rejected by the two reviewers (RISULTATI_esplorazione_v2.md says not
-# to cite it): kept on disk only
-/outputs/fable_review/esplorazione_30nov/RISULTATI_esplorazione_v1_bocciata.md
-/outputs/fable_review/fase_d/*/summary/
-/outputs/fable_review/fase_d/*/events/
-/outputs/fable_review/fase_d/*/refs/
-/outputs/fable_review/fase_d/*/curves/
-/outputs/fable_review/pilots/*/runs*/
-/outputs/fable_review/pilots/*/heads_*/
-/outputs/fable_review/pilots/*/curves_*/
-/outputs/fable_review/pilots/B3_meccanismo/decomp/
-/outputs/fable_review/pilots/B3_meccanismo/scores/
-/outputs/fable_review/pilots/B1_bilancio/b1_levels.csv
-/outputs/fable_review/pilots/B1_bilancio/b1_exits.csv
-/outputs/fable_review/pilots/B1_bilancio/b1_frontier.csv
-/outputs/fable_review/esplorazione_30nov/aotl.csv
-/outputs/fable_review/fase_d/imagenet/out/tables/
-
-# python
+# Python
 __pycache__/
 *.py[cod]
 *.egg-info/
-.pytest_cache/
 .ipynb_checkpoints/
+.pytest_cache/
 
-# large arrays and models
+# Large binaries and logs
+*.log
+*.zip
 *.p
 *.pkl
 *.npy
@@ -57,6 +21,6 @@ __pycache__/
 *.pt
 *.pth
 
-# os
+# OS / editors
 .DS_Store
-.gstack/
+.vscode/

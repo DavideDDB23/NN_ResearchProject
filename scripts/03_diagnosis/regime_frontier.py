@@ -1,6 +1,8 @@
-# Accuracy-compute frontier of the four training regimes, interpolated at fixed savings levels 0.1..0.5 across
-# clean test data and severities 3 and 5. Figure 3 plots the CIFAR-100 severity-3 slice.
-# Usage: python scripts/03_diagnosis/regime_frontier.py
+"""Compute accuracy-compute frontiers of the four training regimes for Figure 3.
+
+Evaluates all 24 models on clean data and severities 3 and 5, interpolating
+system accuracy at fixed MAC savings levels `0.1..0.5`.
+"""
 
 import argparse
 import os
@@ -16,7 +18,7 @@ LEVELS = [0.1, 0.2, 0.3, 0.4, 0.5]
 
 
 def frontier(logits, labels, fractions):
-    # Sweep all thresholds in LAMBDAS to trace (savings, system accuracy), then linearly interpolate at LEVELS
+    """Sweep `LAMBDAS` and linearly interpolate system accuracy at fixed MAC savings `LEVELS`."""
     predictions = logits.argmax(axis=2)
     confidences = softmax(logits, axis=-1).max(axis=2)
     exits = exits_all_lambdas(confidences)
@@ -26,6 +28,7 @@ def frontier(logits, labels, fractions):
     order = np.argsort(savings)
     sorted_savings = savings[order]
     sorted_accuracy = accuracy[order]
+    # Return NaN outside the achieved savings range instead of extrapolating flat endpoints.
     result = {
         f"acc@{level}": float(np.interp(level, sorted_savings, sorted_accuracy, left=np.nan, right=np.nan))
         for level in LEVELS

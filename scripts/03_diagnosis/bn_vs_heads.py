@@ -1,13 +1,8 @@
-# Offline BatchNorm vs head adaptation on 2 networks per dataset (seed 0, joint and joint_sd, split 0,
-# 15 standard corruptions, severities 3 and 5): the 5 configurations of Figure 4.
-#   m2                 source network, UCB threshold recalibrated on target cal rows
-#   bn_n4000           BatchNorm statistics recomputed on 4,000 unlabeled adapt images (cached in cache_bn/)
-#   head_grid_n4000    M8b head distillation (3,000 fit + 1,000 held-out for L2 grid)
-#   head_k10_n1000     lightweight head distillation (750 fit rows of adapt[:1000], L2 = 0.01, 10 L-BFGS iters)
-#   c_head_grid_n4000  combined bn_n4000 + head_grid_n4000 (from cache_bn/)
-#
-# Usage:
-#   python scripts/03_diagnosis/bn_vs_heads.py [--workers 3] [--stage all|bn|heads] [--force]
+"""Compare offline BatchNorm adaptation and head adaptation for Figure 4.
+
+Evaluates baseline, BatchNorm, head-adaptation, and combined configurations on
+seed-0 `joint` and `joint_sd` split 0 across severities 3 and 5.
+"""
 
 import argparse
 import copy
@@ -55,11 +50,13 @@ def cache_paths(cache_dir, name, corruption, severity):
 
 
 def bn_statistics(model, images):
-    # Recompute running mean/var of every BatchNorm layer in one pass over unlabeled target images
+    """Return a copy of `model` with BatchNorm running statistics recomputed on unlabeled `images`."""
     adapted = copy.deepcopy(model).eval()
 
     def normalize(bn_layer, activations):
+        """Update one BatchNorm layer with exact batch mean and Bessel-corrected running variance."""
         n_elements = activations.numel() // activations.shape[1]
+        # Normalize with biased batch variance and store Bessel-corrected variance to match PyTorch BatchNorm2d.
         variance, mean = torch.var_mean(activations, dim=(0, 2, 3), correction=0)
         bn_layer.running_mean.copy_(mean)
         bn_layer.running_var.copy_(variance * n_elements / (n_elements - 1))
@@ -75,7 +72,7 @@ def bn_statistics(model, images):
 
 
 def measure_config(new_logits, source_logits, labels, fractions):
-    # new_logits, source_logits: (6000, 9, C) on concatenate([CAL, EVAL]); returns (scalars, head_records, curve)
+    """Calibrate UCB-WSR on the first `N_CAL` rows and return scalars, head error-copying stats, and frontier curve."""
     eval_slice = np.arange(N_CAL, len(new_logits))
     losses, exits = consistency_losses(new_logits, max_softmax(new_logits))
     threshold_index = ucb_index_fast(losses[:, :N_CAL], EPS, DELTA)
@@ -98,7 +95,7 @@ def measure_config(new_logits, source_logits, labels, fractions):
     source_reference = source_predictions[eval_slice, -1]
     heads = []
     for exit_index in range(predictions.shape[1] - 1):
-        # Track newly gained agreements with exit 9, and how many copy an error of exit 9 (new_agree_ref_wrong)
+        # Measure how many newly gained exit-9 agreements occur when exit 9 is wrong.
         agree = predictions[eval_slice, exit_index] == reference
         source_agree = source_predictions[eval_slice, exit_index] == source_reference
         new_agree = agree & ~source_agree
@@ -121,7 +118,7 @@ def measure_config(new_logits, source_logits, labels, fractions):
 
 
 def fit_k10(features, exit9_logits, weights, biases, l2=0.01, max_iter=10):
-    # Budget head adaptation (head_k10_n1000): fixed L2 = 0.01 and only 10 L-BFGS iterations, no validation grid
+    """Fit exits 1..8 with fixed `l2 = 0.01` and 10 L-BFGS iterations (`head_k10_n1000`)."""
     teacher = F.softmax(torch.as_tensor(np.asarray(exit9_logits), dtype=torch.float32), dim=1)
     new_weights, new_biases = [], []
     for block_features, source_weight, source_bias in zip(split_by_exit(features), weights, biases):
@@ -133,7 +130,7 @@ def fit_k10(features, exit9_logits, weights, biases, l2=0.01, max_iter=10):
 
 
 def run_bn_cache(run_dirs, corruptions, out_dir, data_dir, force):
-    # Stage 1 (MPS/CPU): compute bn_n4000 logits and features for all 10,000 images into cache_bn/
+    """Cache BN-adapted logits and float16 pooled head features on all 10,000 images into `cache_bn/`."""
     cache_dir = os.path.join(out_dir, "cache_bn")
     os.makedirs(cache_dir, exist_ok=True)
     device = torch.device(default_device())
@@ -168,7 +165,7 @@ def run_bn_cache(run_dirs, corruptions, out_dir, data_dir, force):
 
 
 def run_case(job):
-    # Stage 2 (CPU): evaluate all 5 configs (m2, bn_n4000, head_grid_n4000, head_k10_n1000, c_head_grid_n4000)
+    """Evaluate all five Figure-4 adaptation configurations for one `(model, corruption)` job."""
     network_dir, corruption, out_dir, data_dir, force = job
     torch.set_num_threads(1)
     info = run_info(network_dir)
@@ -194,7 +191,8 @@ def run_case(job):
 
     runs_rows, head_rows, curve_list = [], [], []
     fit_4k, held_4k = ADAPT[:3000], ADAPT[3000:]
-    fit_1k = ADAPT[:750]  # first 3/4 of adapt[:1000]
+    # Budget variant uses the same 3/4 training share from the first 1,000 adaptation rows.
+    fit_1k = ADAPT[:750]
 
     for severity in SEVERITIES:
         logits = np.asarray(all_logits[severity - 1])

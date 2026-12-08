@@ -1,7 +1,8 @@
-# Offline analysis and base-rate disagreement check on the ImageNet Colab tables (outputs/reality_check/imagenet/).
-# Evaluates clean ImageNet val and the 4 ImageNet-C severity-3 corruptions: clean savings, M1/M2 risk & savings,
-# exit-8 held-out train vs val accuracy, and P(dis | exit 9 wrong) / P(dis | exit 9 right) at M2 (0.83 / 0.77).
-# Usage: python scripts/05_reality_check/imagenet_analysis.py
+"""Evaluate offline risk, savings, and disagreement ratios on exported ImageNet tables.
+
+Splits each 25,000-image held-out domain 50/50 into calibration and evaluation
+folds using 0-indexed exits (`0..8`).
+"""
 
 import argparse
 import json
@@ -16,13 +17,13 @@ DOMAINS = ["clean", "defocus_blur_3", "fog_3", "gaussian_noise_3", "jpeg_compres
 
 
 def exits_of(scores, threshold):
-    # First 0-based exit (0..7) with score > threshold, or 8 (exit 9) if none exceeds it
+    """Return the first 0-indexed exit (`0..7`) with score strictly above `threshold`, or `8`."""
     above = scores > threshold
     return np.where(above.any(axis=1), above.argmax(axis=1), 8)
 
 
 def consistency_grid(scores, predictions):
-    # Binary consistency loss (exit used != exit 9) over every threshold in LAMBDAS: (K, N)
+    """Return binary consistency losses `(K, N)` comparing chosen exits against exit 9 across `LAMBDAS`."""
     grid = np.empty((len(LAMBDAS), len(scores)), dtype=np.float64)
     for threshold_index, threshold in enumerate(LAMBDAS):
         exits = exits_of(scores, threshold)
@@ -31,7 +32,7 @@ def consistency_grid(scores, predictions):
 
 
 def evaluate_at(scores, predictions, labels, threshold, mac_fractions):
-    # Compute savings, consistency risk, E1 harmful share, exit-9 accuracy, and disagreement-rate ratio at one threshold
+    """Return savings, consistency risk, harmful share, exit-9 accuracy, and disagreement ratio at `threshold`."""
     exits = exits_of(scores, threshold)
     used_predictions = predictions[np.arange(len(exits)), exits]
     right_exit9 = predictions[:, 8] == labels
@@ -65,7 +66,6 @@ def main():
     print(f"Exit 8 accuracy: held-out head-train {heads_log[-1]['held_out_accuracy']:.3f} -> "
           f"ImageNet val {clean_summary['accuracy_per_exit'][7]:.3f}\n")
 
-    # Load clean and the 4 ImageNet-C domains, splitting each 50/50 into calibration and evaluation folds
     tables_dir = os.path.join(args.dir, "tables")
     domains = {}
     for name in DOMAINS:
@@ -83,7 +83,7 @@ def main():
             "eval": (scores[order[half:]], preds[order[half:]], labels[order[half:]]),
         }
 
-    # M1 calibrates lambda once on clean cal; M2 recalibrates lambda on each domain's own cal half
+    # Clean threshold stays fixed for the uncalibrated transfer check; each domain also recalibrates on its cal half.
     clean_cal_scores, clean_cal_preds, _ = domains["clean"]["cal"]
     threshold_m1 = float(LAMBDAS[ucb_index_fast(consistency_grid(clean_cal_scores, clean_cal_preds), EPS, DELTA)])
     print(f"{'domain':18s} {'M1 sav':>8s} {'M1 risk':>8s} {'M2 sav':>8s} {'M2 risk':>8s} "

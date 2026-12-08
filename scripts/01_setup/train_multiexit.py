@@ -1,5 +1,4 @@
-# Train one multi-exit ResNet-20 (dataset, regime, seed).
-# Usage: python scripts/01_setup/train_multiexit.py --dataset cifar100 --regime mixed --seed 0
+"""Train one multi-exit ResNet-20 model for a single `(dataset, regime, seed)` run."""
 
 import argparse
 import json
@@ -56,10 +55,9 @@ def main():
     val_loader = DataLoader(val_set, batch_size=500, shuffle=False, **loader_args)
 
     def make_model():
-        # Factory passed to train_regime so phase 1 and phase 2 build clean CPU instances with identical layout
         return MultiExitResNet20(NUM_CLASSES[args.dataset])
 
-    # Save run metadata (including git commit and device) before training; disjoint/mixed also log the shared backbone
+    # Record environment metadata before training; skip directories that already hold a finished checkpoint.
     info = dict(vars(args), git_commit=git_commit(), torch=torch.__version__, cuda=torch.version.cuda,
                 gpu=torch.cuda.get_device_name() if args.device == "cuda" else args.device)
     dirs = [(run_dir, args.regime)]

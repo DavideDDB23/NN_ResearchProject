@@ -1,12 +1,4 @@
-# Prints all online results reported in Sections 3-4 of the final report:
-#   1. Step shift (24 networks, 15 corruptions, severities 3 and 5): M4 steady state, M7w against M4 and M8c with
-#      95% two-way bootstrap intervals, net gain and payback share over 30,000 post-shift inputs, M7wgd detector
-#      false alarms and gap to M7w, M4h against M4 and M7w.
-#   2. Return to clean and mixed corruptions (seed 0, severity 3): risk in the first 5,000 clean inputs and net
-#      savings over the whole stream.
-#   3. 4 extra corruptions: M7w net gain over 30,000 post-shift inputs.
-#   4. CIFAR-10.1 online (if outputs/online/cifar101 exists): M4 risk and net savings.
-# Usage: python scripts/04_online/summarize_online.py [--dir outputs/online]
+"""Print online stream summaries, paired bootstrap intervals, and post-shift payback tables."""
 
 import argparse
 import glob
@@ -16,19 +8,19 @@ import numpy as np
 import pandas as pd
 
 CASE = ["dataset", "regime", "seed", "domain"]
-BLOCK = 100                  # inputs per point of the saved curves
+BLOCK = 100
 BOOTSTRAP_SAMPLES = 2000
 
 
 def load_csvs(folder, kind):
+    # Skip empty placeholder files (for example event logs with no recorded events).
     files = sorted(glob.glob(f"{folder}/{kind}/*.csv"))
     frames = [pd.read_csv(file) for file in files if os.path.getsize(file) > 1]
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
 def bootstrap_interval(table, samples=BOOTSTRAP_SAMPLES, seed=0):
-    # 95% two-way bootstrap CI of the mean: resamples rows (networks) and columns (corruptions) independently
-    # so both sources of variance are captured without assuming independence within a network or corruption.
+    """Return a 95% two-way bootstrap interval by resampling network rows and corruption columns independently."""
     values = table.to_numpy()
     rng = np.random.default_rng(seed)
     means = np.empty(samples)
@@ -40,7 +32,7 @@ def bootstrap_interval(table, samples=BOOTSTRAP_SAMPLES, seed=0):
 
 
 def paired_difference(summary, method_a, method_b, window, column="net"):
-    # Difference method_a - method_b of each (network, corruption), averaged over the repetitions
+    """Return per-`(network, domain)` differences `method_a - method_b` averaged over stream repetitions."""
     means = summary[summary.window == window].groupby(CASE + ["method"])[column].mean().unstack("method")
     difference = (means[method_a] - means[method_b]).rename("diff").reset_index()
     difference["network"] = difference.dataset + "/" + difference.regime + "/" + difference.seed.astype(str)
@@ -61,14 +53,14 @@ def print_paired(summary, comparisons):
 
 
 def payback_summary(folder, summary, t_shift=10000, n_post=30000):
-    # Per stream, the cost saved by M7w over M4 after the shift (fit included): share of streams where it is
-    # positive at the end, and mean saving per post-shift input
+    """Compute share of `(network, domain)` cases with positive cumulative post-shift savings over `M4`."""
     jobs = set()
     for case in summary[CASE].drop_duplicates().itertuples():
         jobs.add(f"{case.dataset}_{case.regime}_seed{case.seed}_{case.domain.replace(':', '_')}")
     rows = []
     for job in sorted(jobs):
         with np.load(f"{folder}/curves/{job}_M7w.npz") as m7w, np.load(f"{folder}/curves/{job}_M4.npz") as m4:
+            # Saved curves average over repetitions and BLOCK-input bins, so multiplying by BLOCK gives total cost.
             saved = np.cumsum((m4["cost"] - m7w["cost"])[t_shift // BLOCK:]) * BLOCK
         rows.append({"dataset": job.split("_")[0], "severity": int(job.rsplit("_", 1)[1]),
                      "paid": saved[-1] > 0, "net_gain_30k": saved[-1] / n_post})
@@ -82,7 +74,6 @@ def main():
     parser.add_argument("--dir", default="outputs/online")
     args = parser.parse_args()
 
-    # 1. Step shift
     step_dir = f"{args.dir}/step_shift"
     summary = load_csvs(step_dir, "summary")
     summary["severity"] = summary.domain.str.split(":").str[1].astype(int)
@@ -114,7 +105,6 @@ def main():
     starts = events[(events.method == "M7wgd") & (events.kind == "phase_start")]
     print(f"\n   M7wgd pre-shift false alarms: {(starts.t < 10000).sum()} of {len(starts)} starts")
 
-    # 2. Return to clean and mixed corruptions
     print("\n2. RETURN TO CLEAN & MIXED CORRUPTIONS (seed 0, severity 3, 6 repetitions):")
     for name, windows in [("return_to_clean", ["back_0_5k", "all"]), ("mixed_corruptions", ["post_all", "all"])]:
         folder = f"{args.dir}/{name}"
@@ -123,14 +113,12 @@ def main():
                  .groupby(["dataset", "method", "window"])[["net", "risk"]].mean().unstack("window"))
         print(f"\n   {name}\n" + table.round(4).to_string())
 
-    # 3. 4 extra corruptions
     extra_dir = f"{args.dir}/extra_corruptions"
     extra_summary = load_csvs(extra_dir, "summary")
     extra_summary["severity"] = extra_summary.domain.str.split(":").str[1].astype(int)
     print("\n3. FOUR EXTRA CORRUPTIONS (24 networks, 10 repetitions):")
     print(payback_summary(extra_dir, extra_summary).round(3).to_string())
 
-    # 4. CIFAR-10.1 online (only once its online run exists)
     cifar101_dir = f"{args.dir}/cifar101"
     if os.path.isdir(f"{cifar101_dir}/summary"):
         cifar101_summary = load_csvs(cifar101_dir, "summary")

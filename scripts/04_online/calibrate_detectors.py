@@ -1,10 +1,7 @@
-# Calibrates the two total-variation thresholds on clean streams (seed 0, the 4 networks of each dataset,
-# 10 repetitions of 40,000 inputs, moving average over EMA_WINDOW inputs): the smallest kappa in GRID with at most
-# 1% false alarms.
-#   guard_kappa  reference taken at input 10,000; max TV over inputs 10,001..40,000 (used by M7wg, M7wgd)
-#   start_kappa  reference fixed to the mean exit-1 probabilities of the clean calibration pool; max TV over all
-#                inputs (used by M7wgd)
-# Writes outputs/online/detectors.json. Usage: python scripts/04_online/calibrate_detectors.py
+"""Calibrate total-variation start and guard thresholds on clean streams and write `detectors.json`.
+
+Both thresholds pick the smallest grid value exceeded on at most 1% of 40 clean streams.
+"""
 
 import argparse
 import json
@@ -20,8 +17,7 @@ N_INPUTS, T_REFERENCE, REPS = 40000, 10000, 10
 
 
 def worst_clean_distances(dataset, regime):
-    # Track the max Total Variation distance TV(p, q) = 0.5 * sum(|p - q|) of the EMA exit-1 probabilities
-    # against the clean calibration mean (start detector) and against the state at t = 10,000 (guard).
+    """Return peak total-variation distances over clean streams for the guard and start detector."""
     calibration_rows, stream_rows = disjoint_pools()
     logits = load_logits(dataset, regime, 0)
     exit1 = exit1_probabilities(logits[stream_rows])
@@ -34,6 +30,7 @@ def worst_clean_distances(dataset, regime):
     for t in range(N_INPUTS):
         moving_mean += (exit1[stream.rows[:, t]] - moving_mean) / EMA_WINDOW
         worst_start = np.maximum(worst_start, 0.5 * np.abs(moving_mean - clean_mean).sum(axis=1))
+        # Snapshot the moving mean at T_REFERENCE to match when a post-fit guard reference is recorded.
         if t == T_REFERENCE - 1:
             guard_reference = moving_mean.copy()
         elif t >= T_REFERENCE:
@@ -42,7 +39,7 @@ def worst_clean_distances(dataset, regime):
 
 
 def pick_kappa(worst):
-    # Smallest threshold of GRID exceeded on at most 1% of the clean streams (None if there is none)
+    """Return the smallest threshold in `GRID` exceeded on at most 1% of streams, or `None`."""
     candidates = [kappa for kappa in GRID if np.mean(worst > kappa) <= 0.01]
     return min(candidates, default=None)
 

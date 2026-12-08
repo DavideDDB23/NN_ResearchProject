@@ -1,14 +1,8 @@
-# Online stream simulator over the exported ResNet-20 logits.
-#   - Disjoint pools (`disjoint_pools`): 4,000 calibration images (offline references M1, M2, M8c), 3,000 adaptation
-#     images (seen before t_switch) and 3,000 evaluation images (seen from t_switch on, so the steady state never
-#     reuses the images the maps were fitted on).
-#   - Threshold controller with random audits (Kiyani et al. 2026; Gibbs et al. 2026), without an upper clip on
-#     the threshold.
-#   - Label-free adaptation (M7w, M7wg, M7wgd): per-class vector scaling of the heads (Guo et al. 2017) fitted by
-#     importance-weighted distillation towards exit 9, with an optional total-variation start detector and
-#     domain-change guard on the exit-1 probabilities.
-#   - Static cost-aware exit rule (M4h): trained once on clean val data, no adaptation cost.
-# All repetitions of a stream advance together: every state array has the repetitions on its first axis.
+"""Simulate online early-exit streams over disjoint calibration, adaptation, and evaluation pools.
+
+This module uses 0-indexed exits (`0..8`, with `8` as exit 9) and advances all
+stream repetitions in parallel on axis 0.
+"""
 
 import numpy as np
 import torch
@@ -22,27 +16,28 @@ EPS, DELTA = 0.05, 0.1
 N_CAL, N_ADAPT, N_EVAL = 4000, 3000, 3000
 N_POOL = N_ADAPT + N_EVAL
 
-# Threshold controller (M4 and every method built on it). After every input
-#   lambda <- max(0, lambda + GAMMA * (audited * z / audit rate - EPS))
-# where z = 1 if the exit used disagrees with exit 9 (known only when the input is audited).
+# Experimental parameters of the online threshold controller.
 AUDIT_RATE = 0.05
 GAMMA = 2e-4
-# adaptation phase (M7w, M7wg, M7wgd)
-AUDIT_RATE_ADAPT = 0.25  # audit rate while the phase collects rows
-N_TARGET = 3000          # rows used to fit the maps
-HOLDOUT_EVERY = 4        # one image in 4 is kept out of the fit and used to restart the threshold
-RESTART_TEST = 2.0       # restart only if the held-out risk is more than 2 standard errors away from EPS
-EMA_WINDOW = 1000        # moving average of the exit-1 probabilities (start detector and guard)
+# Experimental parameters of the online vector-scaling adaptation phase.
+AUDIT_RATE_ADAPT = 0.25
+N_TARGET = 3000
+HOLDOUT_EVERY = 4
+RESTART_TEST = 2.0
+EMA_WINDOW = 1000
 
 
 def half_pools(n=10000, seed=0):
-    # Deterministic 50/50 split (used by the CIFAR-10.1 offline check and by the batch-1 latency)
+    """Return two sorted disjoint 50/50 index arrays used by CIFAR-10.1 and latency checks."""
     order = np.random.default_rng(seed).permutation(n)
     return np.sort(order[:n // 2]), np.sort(order[n // 2:])
 
 
 def disjoint_pools(n=10000, seed=0):
-    # Calibration rows and stream rows (adaptation pool followed by evaluation pool) of the 10,000 test images
+    """Return calibration indices and concatenated `(adaptation, evaluation)` stream pool indices.
+
+    Separates the 4,000 calibration rows, 3,000 adaptation rows, and 3,000 evaluation rows.
+    """
     order = np.random.default_rng(seed).permutation(n)
     calibration = order[:N_CAL]
     adaptation = order[N_CAL:N_CAL + N_ADAPT]
@@ -50,23 +45,24 @@ def disjoint_pools(n=10000, seed=0):
     return np.sort(calibration), np.concatenate([np.sort(adaptation), np.sort(evaluation)])
 
 
+# Assign holdout membership by pool image index so repeated draws stay in the same split.
 HOLDOUT_RANK = np.random.default_rng(1).permutation(N_POOL)
 
 
 def is_holdout(row):
-    # Fixed property of each pool image, so the same image never enters both the map fit and the threshold restart
+    """Return whether pool image `row` belongs to the 1-in-4 holdout split for threshold restart."""
     return HOLDOUT_RANK[row] % HOLDOUT_EVERY == HOLDOUT_EVERY - 1
 
 
 def split_holdout(buffer):
-    # Buffer entries are (domain, pool row, audited, audit rate). Returns (rows for the fit, held-out rows).
+    """Partition buffered `(domain, row, audited, rate)` tuples into map-fit and holdout lists."""
     fit_rows = [entry for entry in buffer if not is_holdout(entry[1])]
     holdout_rows = [entry for entry in buffer if is_holdout(entry[1])]
     return fit_rows, holdout_rows
 
 
 def softmax_max(logits):
-    # Max softmax probability and predicted class of every exit: logits (N, 9, C) -> (N, 9), (N, 9)
+    """Return maximum softmax probability and argmax class for every exit in `(N, 9, C)` logits."""
     shifted = logits - logits.max(axis=-1, keepdims=True)
     probabilities = np.exp(shifted)
     probabilities /= probabilities.sum(axis=-1, keepdims=True)
@@ -74,7 +70,7 @@ def softmax_max(logits):
 
 
 def apply_vector_scaling(logits, scale, bias):
-    # Per-class scale and bias on the logits of heads 1..8 (exit 9 is never changed)
+    """Apply per-class scale and bias to exits 1..8 while leaving exit 9 unchanged."""
     if scale is None:
         return logits
     mapped = logits.copy()
@@ -83,18 +79,21 @@ def apply_vector_scaling(logits, scale, bias):
 
 
 def tables(logits, scale=None, bias=None):
-    # Max softmax scores of heads 1..8 (N, 8) and predicted classes of the 9 exits (N, 9), after the maps if given
+    """Return `(N, 8)` float32 head scores and `(N, 9)` int16 exit predictions after optional scaling."""
     scores, predictions = softmax_max(apply_vector_scaling(logits, scale, bias))
     return scores[:, :8].astype(np.float32), predictions.astype(np.int16)
 
 
 def fit_vector_scaling(logits, weights=None):
-    # Per-class scale and bias of each head 1..8, fitted by distillation towards the softmax of exit 9
-    # (full-batch L-BFGS, optionally importance-weighted). Returns scales (8, C), biases (8, C) and the number of
-    # loss evaluations, which gives the cost of the fit.
+    """Fit per-class vector scaling on exits 1..8 by KL distillation towards exit 9.
+
+    Uses self-normalized weights when `weights` is given and returns `(scales, biases, evaluations)`.
+    """
+    # Limit intra-op threads to prevent oversubscription across multiprocessing workers.
     torch.set_num_threads(1)
     teacher = F.softmax(torch.as_tensor(logits[:, 8], dtype=torch.float32), dim=1)
     if weights is not None:
+        # Self-normalize inverse-propensity weights so the ratio objective has unit total weight.
         weights = torch.as_tensor(np.asarray(weights, np.float64) / np.sum(weights), dtype=torch.float32)
     n_classes = logits.shape[2]
     scales = np.ones((8, n_classes), np.float32)
@@ -107,6 +106,7 @@ def fit_vector_scaling(logits, weights=None):
         optimizer = torch.optim.LBFGS([scale, bias], max_iter=MAX_ITER, line_search_fn="strong_wolfe")
 
         def closure():
+            """Evaluate weighted KL distillation for one head and increment the L-BFGS call count."""
             nonlocal evaluations
             evaluations += 1
             optimizer.zero_grad()
@@ -124,7 +124,7 @@ def fit_vector_scaling(logits, weights=None):
 
 
 def exit1_probabilities(logits):
-    # Softmax of exit 1 with the source head (N, C): the label-free signal of the start detector and of the guard
+    """Return `(N, C)` float32 source exit-1 probabilities used by the detector and guard."""
     shifted = logits[:, 0].astype(np.float64)
     shifted -= shifted.max(axis=1, keepdims=True)
     probabilities = np.exp(shifted)
@@ -132,13 +132,15 @@ def exit1_probabilities(logits):
 
 
 def fit_cost(evaluations, n_rows, n_classes, dataset):
-    # Cost of a map fit, in full ResNet-20 forward passes
+    """Convert vector-scaling L-BFGS closure calls to plain ResNet-20 forward-pass equivalents."""
+    # Count forward plus backward elementwise scale-and-bias ops against plain ResNet-20 MACs.
     return evaluations * 2 * n_rows * n_classes / RESNET20_FULL_MACS[dataset]
 
 
 def risk_at(logits, weights, scale, bias, threshold):
-    # Importance-weighted consistency risk at one threshold and its standard error
+    """Return self-normalized importance-weighted consistency risk and standard error at `threshold`."""
     scores, predictions = tables(logits, scale, bias)
+    # Use strict inequality to match Fast yet Safe (`fys.compute_exits`).
     above = scores > threshold
     exits = np.where(above.any(axis=1), above.argmax(axis=1), 8)
     disagree = (predictions[np.arange(len(exits)), exits] != predictions[:, 8]).astype(float)
@@ -148,7 +150,7 @@ def risk_at(logits, weights, scale, bias, threshold):
 
 
 def restart_lambda(logits, weights, fractions, scale, bias):
-    # Threshold with the largest importance-weighted savings among those with weighted risk <= EPS
+    """Return the threshold in `LAMBDAS` maximizing weighted savings with weighted risk at most `EPS`."""
     scores, predictions = tables(logits, scale, bias)
     above = scores[None, :, :] > LAMBDAS[:, None, None]
     exits = np.where(above.any(axis=2), above.argmax(axis=2), 8)
@@ -162,43 +164,42 @@ def restart_lambda(logits, weights, fractions, scale, bias):
 
 
 def ucb_lambda(logits, scale=None, bias=None, scores=None):
-    # Fast yet Safe threshold (WSR upper confidence bound on the consistency risk) from calibration logits.
-    # `scores` replaces the max softmax of the heads (static cost-aware rule of M4h).
+    """Return the WSR-UCB consistency threshold on `logits`, optionally using custom `scores`."""
     mapped = apply_vector_scaling(logits, scale, bias)
     if scores is None:
         scores = tables(logits, scale, bias)[0]
     else:
         scores = np.asarray(scores, np.float32)
+    # Append exit-9 score 1.0 to match the 9-column interface of analysis.consistency_losses.
     confidences = np.concatenate([scores, np.ones((len(scores), 1), np.float32)], axis=1)
     losses, _ = consistency_losses(mapped, confidences)
     return float(LAMBDAS[ucb_index_fast(losses, EPS, DELTA)])
 
 
 class Stream:
-    # Segments [(domain, number of inputs), ...] seen by n_reps repetitions. rows[r, t] is the pool row of input t in
-    # repetition r: from the adaptation pool before t_switch, from the evaluation pool after.
+    """Hold deterministic domain schedules and disjoint pool indices for `n_reps` parallel streams."""
+
     def __init__(self, segments, n_reps, seed):
+        """Sample `(n_reps, n_inputs)` pool rows switching from adaptation to evaluation at `t_switch`."""
         self.names = list(dict.fromkeys(name for name, _ in segments))
         self.domains = np.concatenate([np.full(length, self.names.index(name)) for name, length in segments])
         n_inputs = len(self.domains)
         self.starts = list(np.cumsum([0] + [length for _, length in segments])[:-1])
+        # Switch pools at the first segment boundary >= 20,000, or at 25,000 for two-segment step shifts.
         later_starts = [int(start) for start in self.starts if start >= 20000]
         self.t_switch = later_starts[0] if later_starts else min(25000, n_inputs)
         rng = np.random.default_rng(seed)
+        # Draw with replacement from the adaptation pool before t_switch and the disjoint eval pool after.
         self.rows = rng.integers(N_ADAPT, size=(n_reps, n_inputs))
         self.rows[:, self.t_switch:] = N_ADAPT + rng.integers(N_EVAL, size=(n_reps, n_inputs - self.t_switch))
 
 
 def simulate(stream, base, fractions, dataset, method, threshold_init, seed):
-    # Runs one method on every repetition of the stream. `method` holds the parts of the method:
-    #   fixed_thresholds  one fixed threshold per segment, no audits (M1, M2)
-    #   controller        threshold controller with audits (M4 and the methods built on it)
-    #   score_tables      static cost-aware scores instead of the max softmax (M4h)
-    #   swap              offline maps and threshold swapped in at a given input (M8c)
-    #   adapt             adaptation phase, started at the shift ("oracle") or by the detector (M7w, M7wg, M7wgd)
-    #   guard             back to the source heads when the inputs drift away after a fit (M7wg, M7wgd)
-    # Returns per-input records (repetitions x inputs) and the list of events.
-    # 1. Setup tables and state
+    """Simulate one online or offline-reference method across all repetitions of `stream`.
+
+    Returns per-step metric arrays `(n_reps, n_inputs)` and lifecycle event dicts.
+    Each repetition runs at most one adaptation phase (`phase_done` prevents restarts).
+    """
     rng = np.random.default_rng(seed)
     n_reps, n_inputs = stream.rows.shape
     all_reps = np.arange(n_reps)
@@ -231,6 +232,7 @@ def simulate(stream, base, fractions, dataset, method, threshold_init, seed):
 
     detector_start = adapt is not None and adapt["start"] == "detector"
     if guard is not None or detector_start:
+        # Track unadapted source exit-1 probabilities so fitted maps do not create a feedback loop.
         exit1_tables = [exit1_probabilities(base["logits"][name]) for name in names]
         clean_mean = exit1_probabilities(base["cal"]["clean"]).mean(axis=0).astype(np.float64)
         moving_mean = np.tile(clean_mean, (n_reps, 1))
@@ -241,7 +243,6 @@ def simulate(stream, base, fractions, dataset, method, threshold_init, seed):
         threshold_before_fit = np.zeros(n_reps)
 
     for t in range(n_inputs):
-        # 2. Domain swap, start detector, and guard
         domain = stream.domains[t]
         if swap is not None and t == swap["t"]:
             for domain_index, name in enumerate(names):
@@ -258,7 +259,7 @@ def simulate(stream, base, fractions, dataset, method, threshold_init, seed):
             if adapt["start"] == "oracle":
                 start = np.full(n_reps, t == adapt["t_start"])
             else:
-                # Total variation distance between the moving exit-1 distribution and the clean calibration mean
+                # Start adaptation when EMA exit-1 total variation exceeds the clean-calibrated threshold.
                 start = 0.5 * np.abs(moving_mean - clean_mean).sum(axis=1) > adapt["kappa"]
             new_phase = start & ~in_phase & ~phase_done
             in_phase |= new_phase
@@ -268,7 +269,7 @@ def simulate(stream, base, fractions, dataset, method, threshold_init, seed):
         if guard is not None or detector_start:
             moving_mean += (exit1_tables[domain][rows] - moving_mean) / EMA_WINDOW
         if guard is not None and guard_armed.any():
-            # Roll back to source heads if exit-1 probabilities drift away from the post-fit reference
+            # Roll back to source heads if exit-1 probabilities drift away from the post-fit reference.
             distance = 0.5 * np.abs(moving_mean - guard_reference).sum(axis=1)
             for rep in np.flatnonzero(guard_armed & (distance > guard["kappa"])):
                 for domain_index in range(len(names)):
@@ -279,18 +280,19 @@ def simulate(stream, base, fractions, dataset, method, threshold_init, seed):
                 events.append({"rep": int(rep), "t": t, "kind": "guard_fire", "tv": float(distance[rep]),
                                "lam_before": threshold_at_fire, "lam_after": float(thresholds[rep])})
 
-        # 3. Exit decision, audit, and threshold update
         scores = score_tables[domain][all_reps, rows]
         predictions = prediction_tables[domain][all_reps, rows]
         above = scores > thresholds[:, None]
         exits = np.where(above.any(axis=1), above.argmax(axis=1), 8)
         predicted = predictions[all_reps, exits]
+        # Inputs reaching exit 9 always agree with exit 9, so disagreement is possible only for exits < 8.
         disagree = (predicted != predictions[:, 8]) & (exits < 8)
         if adapt is not None:
             audit_rate = np.where(in_phase, AUDIT_RATE_ADAPT, AUDIT_RATE)
         else:
             audit_rate = np.full(n_reps, AUDIT_RATE)
         audited = (rng.random(n_reps) < audit_rate) & (exits < 8) & (fixed_thresholds is None)
+        # Audited early exits pay the remaining backbone and head cost up to exit 9.
         out["cost"][:, t] = fractions[exits] + audited * (fractions[8] - fractions[exits])
         out["gross"][:, t] = 1.0 - fractions[exits]
         out["z"][:, t] = disagree
@@ -299,13 +301,15 @@ def simulate(stream, base, fractions, dataset, method, threshold_init, seed):
         out["lam"][:, t] = thresholds
         out["exit"][:, t] = exits
         if method.get("controller"):
+            # Keep thresholds unbounded above 1.0; inputs above 1.0 always reach exit 9 and pull lambda down.
             thresholds = np.maximum(0.0, thresholds + GAMMA * (audited * disagree / audit_rate - EPS))
         if adapt is None:
             continue
 
-        # 4. Adaptation buffer and vector-scaling fit
+        # Buffer inputs whose exit-9 logits were computed: audited early exits and natural exit-9 inputs.
         for rep in np.flatnonzero((audited | (exits == 8)) & in_phase):
             row = int(rows[rep])
+            # Record inclusion probability (audit_rate or 1.0) to reweight against exit-9 selection bias.
             rate = float(audit_rate[rep]) if audited[rep] else 1.0
             buffers[rep].append((domain, row, bool(audited[rep]), rate))
             if not is_holdout(row):
@@ -326,6 +330,7 @@ def simulate(stream, base, fractions, dataset, method, threshold_init, seed):
                     [base["logits"][names[domain_index]][row] for domain_index, row, _, _ in holdout_rows])
                 holdout_weights = np.array([1.0 / rate for _, _, _, rate in holdout_rows])
                 risk, standard_error = risk_at(holdout_logits, holdout_weights, scale, bias, thresholds[rep])
+                # Operational holdout rule: reset lambda only if weighted risk departs from EPS by > 2 SE.
                 if abs(risk - EPS) > RESTART_TEST * standard_error:
                     thresholds[rep] = restart_lambda(holdout_logits, holdout_weights, fractions, scale, bias)
             if guard is not None:

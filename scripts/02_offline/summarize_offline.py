@@ -1,10 +1,4 @@
-# Print all offline numbers reported in Section 1 of the final report:
-#   1. M1 mean consistency risk by severity (up to 0.127 / 0.070 at severity 5)
-#   2. M2 share of clean savings retained at severity 3 with 95% hierarchical bootstrap CI
-#   3. M8b median recovery (severity >= 3) and 1/4-drop criterion per seed and overall
-#   4. M8b compute payback at severity 3 (if adaptation_cost_payback.csv exists)
-#   5. Per-input oracle vs M2 savings at severity 3 (if per_input_oracle.csv exists)
-# Usage: python scripts/02_offline/summarize_offline.py
+"""Summarize offline risk, retained savings, `M8b` recovery, payback, and oracle results."""
 
 import argparse
 import os
@@ -16,14 +10,17 @@ from eesavings.analysis import DATASETS
 
 
 def hierarchical_bootstrap(cube, clean, rng, n_boot=50000):
-    # Crossed corruptions & splits shared across networks; seeds resampled within each regime.
-    # Vectorized over bootstrap replicates for low Monte Carlo variance.
+    """Return a 95% crossed bootstrap confidence interval for `mean(cube) / mean(clean)`.
+
+    Keeps regimes fixed, shares resampled corruptions and splits across all models,
+    and resamples seeds within each regime.
+    """
     n_regimes, n_seeds, n_corruptions, n_splits = cube.shape
     corruption_draws = rng.integers(0, n_corruptions, size=(n_boot, n_corruptions))
     split_draws = rng.integers(0, n_splits, size=(n_boot, n_splits))
     seed_draws = rng.integers(0, n_seeds, size=(n_boot, n_regimes, n_seeds))
 
-    # Mean over resampled splits for each replicate, processed in chunks to keep memory small.
+    # Process replicates in chunks to bound peak memory during einsum contractions.
     ratios = np.empty(n_boot, dtype=np.float64)
     chunk_size = 5000
     regime_index = np.arange(n_regimes)[None, :, None]
@@ -47,8 +44,12 @@ def hierarchical_bootstrap(cube, clean, rng, n_boot=50000):
 
 
 def recovery_table(results, min_drop=0.01):
-    # Share of the M2 drop (clean - M2) recovered by M8b on matched splits, ignoring negligible drops (< 1%).
+    """Compute `M8b` recovery of `(clean - M2)` on matched splits for severities >= 3.
+
+    Excludes cases with `clean - M2 < min_drop` so tiny denominators do not distort ratios.
+    """
     run_keys = ["dataset", "regime", "seed", "split"]
+    # Restrict clean and M2 rows to splits where M8b was actually run.
     matched = results.merge(results[results.method == "M8b"][run_keys].drop_duplicates(), on=run_keys)
     clean_means = matched[matched.method == "clean"].groupby(["dataset", "regime", "seed"]).savings.mean()
     paired = matched[matched.method.isin(["M2", "M8b"])].groupby(

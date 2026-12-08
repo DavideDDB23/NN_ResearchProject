@@ -1,6 +1,8 @@
-# Effect of consistency vs harmful-disagreement (E1) certificates on BatchNorm adaptation.
-# Reads BN-adapted logits cached by bn_vs_heads.py (seed 0, joint and joint_sd, split 0, severities 3 and 5).
-# Usage: python scripts/03_diagnosis/bn_e1_certificate.py
+"""Compare consistency and oracle `E1` certificates on source versus BN-adapted models.
+
+Reads BN-adapted logits cached by `bn_vs_heads.py` (`seed 0`, `joint` and
+`joint_sd`, split 0, severities 3 and 5) and writes `outputs/diagnosis/bn_e1.csv`.
+"""
 
 import argparse
 import glob
@@ -16,7 +18,7 @@ EPS, DELTA = 0.05, 0.1
 
 
 def eval_certificate(logits, labels, cal_rows, eval_rows, fractions):
-    # Compare UCB calibration on consistency (cons) vs oracle harmful disagreement (e1 = disagree & exit 9 right)
+    """Calibrate UCB-WSR on consistency (`cons`) and oracle harmful disagreement (`e1`) on `cal_rows`."""
     predictions = logits.argmax(axis=2)
     confidences = softmax(logits, axis=-1).max(axis=2)
     exits = exits_all_lambdas(confidences)

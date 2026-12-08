@@ -1,7 +1,8 @@
-# Exact reproduction of Fast yet Safe (Jazbec et al. 2024) on its precomputed ImageNet logits.
-# Usage:
-#   python scripts/01_setup/reproduce_fys.py             # 100 splits (paper setting)
-#   python scripts/01_setup/reproduce_fys.py --trials 5  # quick check
+"""Reproduce the upstream Fast yet Safe risk-control experiment on precomputed ImageNet logits.
+
+Writes `fys_reproduction.csv`, `models.json`, and `fys_reproduction.png` using
+100 random calibration/test trials (`N_CAL = 100`, `DELTA = 0.1`) by default.
+"""
 
 import argparse
 import json
@@ -21,6 +22,7 @@ DATA_DIR = "data/fys"
 MODELS = ["msdnet", "dvit", "l2wden", "dynperc"]
 RISK_TYPES = ["prediction-consistency", "prediction-gt-gap", "confidence-brier", "confidence-brier-top-pred"]
 RCP_TYPES = ["ucb-wsr", "crc"]
+# Descending threshold grid from 1.0 to 0.0 in steps of 0.01, matching the upstream protocol.
 LAMBDAS = np.arange(0.0, 1.001, 0.01)[::-1]
 EPSILONS = np.arange(0.01, 0.51, 0.01)
 DELTA = 0.1
@@ -51,9 +53,9 @@ def main():
 
         for risk_type in RISK_TYPES:
             start = time.time()
-            # Precompute loss and exit matrices over all thresholds, then run random calibration/test trials
             losses, exits = losses_and_exits(logits, targets, LAMBDAS, risk_type)
             mean_exit = exits.mean(axis=1)
+            # Squared-error Brier loss on probabilities lies in [0, 2]; binary criteria lie in [0, 1].
             loss_bound = 2 if "brier" in risk_type else 1
             test_risk, eff_gains, _, lam_ids = rc_main_fast(
                 losses, mean_exit, EPSILONS, RCP_TYPES, loss_bound=loss_bound,

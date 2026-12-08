@@ -1,16 +1,8 @@
-# Online streams for all the methods of the report:
-#   M1     fixed clean UCB threshold (offline reference)
-#   M2     fixed UCB threshold of each segment's own domain (offline oracle)
-#   M4     online threshold controller with 5% random audits
-#   M4h    M4 with the static cost-aware exit rule, trained once on clean val data (no adaptation cost)
-#   M7w    M4 + importance-weighted vector-scaling adaptation phase started at the shift (oracle start)
-#   M7wg   M7w + total-variation domain-change guard
-#   M7wgd  M7wg + total-variation start detector (fully label-free)
-#   M8c    M4 with offline oracle vector-scaling maps swapped in at the shift
-# One job is one network and one shifted domain; all the methods of a job see the same stream. M7wg and M7wgd read
-# their thresholds from outputs/online/detectors.json (scripts/04_online/calibrate_detectors.py).
-# The commands of the report are in README.md, for example:
-#   python scripts/04_online/run_online.py --out outputs/online/step_shift
+"""Simulate online early-exit streams and save window summaries, events, and block curves.
+
+Every method inside one `(network, domain)` job runs on the exact same random
+stream sequence so comparisons stay paired.
+"""
 
 import argparse
 import json
@@ -27,8 +19,8 @@ from eesavings.online import (AUDIT_RATE, GAMMA, N_POOL, Stream, disjoint_pools,
                               ucb_lambda)
 from eesavings.scores import cost_aware_scores, fit_cost_aware
 
-BLOCK = 100          # inputs per point of the saved curves
-WORST_WINDOW = 1000  # window of the worst moving risk after the shift
+BLOCK = 100
+WORST_WINDOW = 1000
 STREAM_SEED, AUDIT_SEED = 0, 1
 CIFAR101_DIR = "outputs/reality_check/cifar101"
 DETECTORS = "outputs/online/detectors.json"
@@ -40,13 +32,13 @@ def job_name(run, domain):
 
 
 def load_domains(dataset, regime, seed, names):
-    # Logits and labels of every domain of the stream: pool rows (adaptation + evaluation) and calibration rows
+    """Load disjoint calibration and stream-pool logits and labels for every domain in `names`."""
     calibration_rows, stream_rows = disjoint_pools()
     labels = load_labels(dataset, regime, seed)
     base = {"logits": {}, "labels": {}, "cal": {}}
     for name in names:
         if name == "cifar101":
-            # half of CIFAR-10.1 for calibration, the other half repeated to fill the pool
+            # CIFAR-10.1 has 2,000 images: reserve 1,000 for calibration and tile 1,000 to fill N_POOL.
             logits = np.load(f"{CIFAR101_DIR}/{regime}_seed{seed}_logits.npy")
             cifar101_labels = np.load(f"{CIFAR101_DIR}/labels.npy")
             order = np.random.default_rng(0).permutation(len(logits))
@@ -68,12 +60,12 @@ def load_domains(dataset, regime, seed, names):
 
 
 def segments_of(args, domain):
-    # [(domain, number of inputs), ...] of the stream
+    """Return the `[(domain, length), ...]` segment schedule for the chosen stream type."""
     if args.stream == "jump":
         return [("clean", args.t0), (domain, args.t1)]
     if args.stream == "return":
         return [("clean", args.t0), (domain, args.t1), ("clean", args.t2)]
-    # mixed: three corruptions, five apart in CORRUPTIONS, at the same severity
+    # Pick three corruptions spaced by 5 indices so mixed streams span distinct corruption families.
     corruption, severity = domain.rsplit(":", 1)
     first = CORRUPTIONS.index(corruption)
     return [("clean", args.t0)] + [(f"{CORRUPTIONS[(first + step) % 15]}:{severity}", args.t1 // 3)
@@ -81,7 +73,7 @@ def segments_of(args, domain):
 
 
 def method_spec(method, references, segments, kappas):
-    # The parts of each method, as read by eesavings.online.simulate
+    """Build the configuration dictionary passed to `eesavings.online.simulate` for `method`."""
     t_shift = segments[0][1]
     adapt_at_shift = {"start": "oracle", "t_start": t_shift}
     if method == "M1":
@@ -109,8 +101,7 @@ def method_spec(method, references, segments, kappas):
 
 
 def offline_references(base, names, need_m8c):
-    # Offline thresholds from the calibration rows: clean UCB (lam1), UCB of each domain (lam2) and, for M8c,
-    # maps fitted on 3,000 calibration rows of the shifted domain with the UCB threshold of the other rows (lam8)
+    """Compute offline thresholds and optional offline vector-scaling maps from calibration pools."""
     references = {"lam1": ucb_lambda(base["cal"]["clean"]), "lam2": {}, "lam8": {}, "maps8": {}}
     for name in names:
         calibration = base["cal"][name]
@@ -119,6 +110,7 @@ def offline_references(base, names, need_m8c):
             references["lam8"][name] = references["lam1"] if name == "clean" else None
             references["maps8"][name] = None
         else:
+            # Fit maps on 3,000 calibration rows and calibrate the threshold on the disjoint remaining 1,000.
             scale, bias, _ = fit_vector_scaling(calibration[:3000])
             references["lam8"][name] = ucb_lambda(calibration[3000:], scale, bias)
             references["maps8"][name] = (scale, bias)
@@ -126,7 +118,7 @@ def offline_references(base, names, need_m8c):
 
 
 def windows_of(args, segments):
-    # Named windows [start, end) of the stream over which the summary is averaged
+    """Return named half-open `[start, end)` evaluation windows for the stream schedule."""
     t0, t1 = args.t0, args.t1
     end = t0 + t1 + (args.t2 if args.stream == "return" else 0)
     windows = {"all": (0, end), "first_5k": (0, 5000),
@@ -146,7 +138,7 @@ def windows_of(args, segments):
 
 
 def summarize_stream(out, windows, t_shift):
-    # One row per repetition and window, plus the worst moving risk over WORST_WINDOW inputs after the shift
+    """Aggregate per-window metrics and worst moving post-shift risk for every stream repetition."""
     rows = []
     n_inputs = out["cost"].shape[1]
     for rep in range(out["cost"].shape[0]):
@@ -165,14 +157,14 @@ def summarize_stream(out, windows, t_shift):
 
 
 def block_curves(out):
-    # Mean of every per-input record over the repetitions and over blocks of BLOCK inputs
+    """Average per-step stream arrays over repetitions and consecutive `BLOCK`-input bins."""
     n_blocks = out["cost"].shape[1] // BLOCK
     return {key: values[:, :n_blocks * BLOCK].reshape(values.shape[0], n_blocks, BLOCK).mean(axis=(0, 2))
             for key, values in out.items()}
 
 
 def one_job(job):
-    # Run all requested online methods on the same stream for one (network, domain) and save summary, events, and curves
+    """Run all requested methods on one shared stream and save summaries, events, curves, and refs."""
     (dataset, regime, seed), domain, args = job
     start_time = time.time()
     fractions = fractions_of(dataset)
@@ -181,6 +173,7 @@ def one_job(job):
     base = load_domains(dataset, regime, seed, names)
     references = offline_references(base, names, need_m8c="M8c" in args.methods)
     if "M4h" in args.methods:
+        # Fit the static exit rule on clean validation logits so test pools remain untouched.
         val_logits = np.load(os.path.join(run_dir(dataset, regime, seed), "preds", "val_logits.npy"))
         models = fit_cost_aware(val_logits)
         references["h_pool"] = {name: cost_aware_scores(models, base["logits"][name], fractions) for name in names}
@@ -199,6 +192,7 @@ def one_job(job):
     for method in args.methods:
         spec = method_spec(method, references, segments, kappas)
         threshold_init = spec.get("lam_init", references["lam1"])
+        # Reuse the same audit seed across methods so paired runs share identical audit coin flips.
         out, method_events = simulate(stream, base, fractions, dataset, spec, threshold_init, seed=AUDIT_SEED)
         for row in summarize_stream(out, windows_of(args, segments), t_shift):
             summary.append({**job_key, "method": method, "gamma": GAMMA, "pi": AUDIT_RATE, **row})

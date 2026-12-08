@@ -1,9 +1,8 @@
-# Colab script for the ImageNet check: frozen ResNet-50 (IMAGENET1K_V1) with 8 linear heads trained on ImageNet train
-# (with --train) or on half of ImageNet val (without --train), evaluated on clean val and 4 ImageNet-C corruptions at
-# severity 3. Unzip the resulting imagenet_results.zip archive into outputs/reality_check/imagenet/.
-#
-# Local smoke test without ImageNet data:
-#   python scripts/05_reality_check/imagenet_colab.py --fake 32 --out /tmp/test_imagenet --device cpu
+"""Train eight linear heads on frozen ResNet-50 and export clean and ImageNet-C evaluation tables.
+
+Always evaluates on the fixed second half (25,000 images) of ImageNet val so
+train-fitted and val-fitted runs share identical held-out images.
+"""
 
 import argparse
 import json
@@ -19,7 +18,7 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import datasets, transforms
 
-# Compatibility shim for imagecorruptions on NumPy 2.x
+# Compatibility alias required by imagecorruptions on NumPy 2.x.
 if not hasattr(np, "float_"):
     np.float_ = np.float64
 
@@ -38,7 +37,8 @@ NORMALIZE = transforms.Compose([transforms.ToTensor(), transforms.Normalize(MEAN
 
 
 class ValImages(Dataset):
-    # Recursively loads ImageNet images and maps each WordNet ID (nXXXXXXXX) from folder or filename to 0..999
+    """Index ImageNet RGB files recursively and map WordNet IDs (`nXXXXXXXX`) to labels `0..999`."""
+
     def __init__(self, root, wnid_to_idx=None, max_images=None):
         files = []
         for dirpath, _, names in os.walk(root):
@@ -73,7 +73,8 @@ class ValImages(Dataset):
 
 
 class Domain(Dataset):
-    # Applies standard ImageNet 256->224 crop, optional deterministic ImageNet-C corruption, and normalization
+    """Apply ImageNet 256-to-224 center crop, optional deterministic corruption, and normalization."""
+
     def __init__(self, source, corruption=None, fake=False):
         self.source = source
         self.corruption = corruption
@@ -86,6 +87,7 @@ class Domain(Dataset):
         image, label = self.source[index]
         image = CROP(image.convert("RGB"))
         if self.corruption is not None:
+            # Seed per image index so each image gets reproducible corruption across runs.
             np.random.seed(index)
             array = np.asarray(image)
             try:
@@ -104,7 +106,7 @@ def make_fake_dataset(n_images, seed):
 
 
 def sources(args):
-    # Load ImageNet val (50,000 images, 1,000 classes) and optional ImageNet train subset (for --train runs)
+    """Load ImageNet val and an optional ImageNet train subset, checking full class coverage."""
     if args.fake:
         train = make_fake_dataset(4 * args.fake, 3) if args.train else None
         return make_fake_dataset(2 * args.fake, 0), train
@@ -116,13 +118,14 @@ def sources(args):
         train = ValImages(args.train, val.wnid_to_idx, args.max_train)
         n_classes = len(set(train.labels))
         print(f"ImageNet train: {len(train)} images of {n_classes} classes", flush=True)
+        # Abort if a partial train extract misses too many of the 1,000 ImageNet classes.
         if n_classes < MIN_CLASSES:
             raise SystemExit(f"STOP: train block covers only {n_classes} of 1000 classes.")
     return val, train
 
 
 def halves(n_images, fake):
-    # Fixed 50/50 split of ImageNet val: first half trains heads (if no --train), second half is always held out
+    """Split ImageNet val indices 50/50 into the optional head-fit half and fixed evaluation half."""
     order = np.random.default_rng(0).permutation(n_images)
     split_point = n_images // 2 if fake else N_TRAIN_HALF
     return order[:split_point], order[split_point:]
@@ -139,7 +142,7 @@ def autocast(args):
 
 @torch.no_grad()
 def extract(model, dataset, args):
-    # Extract and concatenate the 8 frozen backbone features once in float16 so head training runs in seconds
+    """Extract concatenated float16 frozen backbone features for all eight exit positions once."""
     total_dim = sum(head.in_features for head in model.heads)
     features = np.empty((len(dataset), total_dim), np.float16)
     labels = np.empty(len(dataset), np.int64)
@@ -155,7 +158,7 @@ def extract(model, dataset, args):
 
 
 def train_heads(model, features, labels, args):
-    # Train each of the 8 linear heads independently with Adam, keeping the epoch with best held-out accuracy
+    """Train each linear exit head independently with Adam, keeping the best held-out epoch."""
     dims = [head.in_features for head in model.heads]
     ends = np.cumsum(dims)
     if args.fake:
@@ -212,7 +215,7 @@ def train_heads(model, features, labels, args):
 
 @torch.no_grad()
 def logits_of(model, dataset, args):
-    # Forward pass collecting (N, 9, 1000) float16 logits and ground-truth labels
+    """Collect `(N, 9, 1000)` float16 logits and integer labels across `dataset`."""
     batches = []
     labels = []
     for batch_images, batch_labels in make_loader(dataset, args):
@@ -223,7 +226,7 @@ def logits_of(model, dataset, args):
 
 
 def tables(logits, scale=None, bias=None):
-    # Max-softmax scores of heads 1..8 and argmax predictions of all 9 exits (optionally after vector scaling)
+    """Return max-softmax scores for exits 1..8 and argmax predictions for all nine exits."""
     values = logits.float()
     if scale is not None:
         values = torch.cat([values[:, :8] * scale[None] + bias[None], values[:, 8:]], dim=1)
@@ -232,7 +235,7 @@ def tables(logits, scale=None, bias=None):
 
 
 def oracle_savings(scores, predictions, fractions):
-    # Best MAC savings over LAMBDAS subject to empirical consistency risk <= EPS
+    """Return the largest MAC savings over `LAMBDAS` whose empirical consistency risk is at most `EPS`."""
     best = -float("inf")
     for threshold in LAMBDAS:
         above = scores > float(threshold)
@@ -247,7 +250,7 @@ def oracle_savings(scores, predictions, fractions):
 
 
 def fit_vector_scaling_gpu(logits, max_iter=100):
-    # Fit per-class scale and bias for heads 1..8 by KL distillation towards exit 9 on GPU
+    """Fit per-class vector scaling on exits 1..8 by KL distillation towards exit 9."""
     teacher = F.softmax(logits[:, 8].float(), dim=1)
     n_classes = logits.shape[2]
     scales = torch.ones(8, n_classes, device=logits.device)
@@ -271,7 +274,7 @@ def fit_vector_scaling_gpu(logits, max_iter=100):
 
 
 def maps_test(logits, fractions, device):
-    # 2-fold check of per-class vector-scaling maps on a shifted domain (fitted on half or 3,000 images)
+    """Run two-fold evaluation of vector-scaling maps fitted on half the fold or 3,000 images."""
     order = np.random.default_rng(1).permutation(len(logits))
     folds = [torch.as_tensor(order[:len(order) // 2]), torch.as_tensor(order[len(order) // 2:])]
     results = {"plain": [], "maps_half": [], "maps_3000": []}
@@ -313,7 +316,6 @@ def main():
     train_indices, eval_indices = halves(len(val), args.fake)
     np.save(os.path.join(args.out, "split_eval_indices.npy"), eval_indices)
 
-    # Train the 8 linear heads once on ImageNet train (if --train) or on the first half of ImageNet val
     heads_path = os.path.join(args.out, "heads.pt")
     if not os.path.exists(heads_path):
         heads_data = Domain(train) if train is not None else Domain(Subset(val, train_indices))
@@ -326,7 +328,6 @@ def main():
     model.heads.load_state_dict(torch.load(heads_path, map_location="cpu", weights_only=True))
     model.to(args.device).eval()
 
-    # Evaluate on the held-out half of ImageNet val (clean + 4 ImageNet-C corruptions at severity 3)
     domains = {"clean": Domain(Subset(val, eval_indices))}
     for corruption in CORRUPTIONS:
         domains[f"{corruption}_{SEVERITY}"] = Domain(
@@ -346,6 +347,7 @@ def main():
             "accuracy_per_exit": [round(float(accuracy), 4) for accuracy in accuracies],
             "oracle_savings": round(oracle_savings(scores, predictions, fractions), 4),
         }
+        # Maps test runs only on corrupted domains (no clean control in this script).
         if name != "clean":
             summary["maps"] = maps_test(logits, fractions, args.device)
         np.savez_compressed(

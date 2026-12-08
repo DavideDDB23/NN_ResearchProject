@@ -1,5 +1,8 @@
-# Run all 24 CIFAR trainings (datasets x seeds x regimes), sharing the phase-1 backbone between disjoint and mixed.
-# Usage: python scripts/01_setup/run_trainings.py --seeds 0 1 2 --jobs 1
+"""Schedule all 24 CIFAR training runs across datasets, seeds, and regimes.
+
+Schedules each phase-1 backbone before `disjoint` and `mixed` of the same
+dataset and seed so both regimes reuse one checkpoint.
+"""
 
 import argparse
 import os
@@ -26,7 +29,7 @@ def main():
     log_dir = os.path.join(args.out_dir, "logs")
     os.makedirs(log_dir, exist_ok=True)
 
-    # Queue backbone first for each (dataset, seed) so disjoint and mixed can reuse the saved phase-1 checkpoint
+    # Queue the shared backbone ahead of all four regimes for each (dataset, seed).
     pending = []
     for seed in args.seeds:
         pending += [(dataset, seed, "backbone") for dataset in args.datasets]
@@ -40,7 +43,7 @@ def main():
         while pending or running:
             for job in list(pending):
                 dataset, seed, regime = job
-                # Wait until the shared phase-1 backbone finishes before launching disjoint or mixed
+                # Block disjoint and mixed until their shared phase-1 backbone finishes cleanly.
                 if regime in ("disjoint", "mixed"):
                     if (dataset, seed, "backbone") in failed:
                         pending.remove(job)

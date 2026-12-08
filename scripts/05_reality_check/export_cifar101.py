@@ -1,6 +1,4 @@
-# Export logits of the 12 CIFAR-10 networks on CIFAR-10.1 v6 (Recht et al. 2018).
-# Expects data/cifar10.1/cifar10.1_v6_{data,labels}.npy; writes outputs/reality_check/cifar101/.
-# Usage: python scripts/05_reality_check/export_cifar101.py
+"""Export CIFAR-10.1 v6 logits for all 12 trained CIFAR-10 models."""
 
 import argparse
 import os
@@ -28,7 +26,7 @@ def main():
     labels = np.load(os.path.join(args.data_dir, "cifar10.1_v6_labels.npy"), allow_pickle=False).astype(int)
     np.save(os.path.join(args.out_dir, "labels.npy"), labels)
 
-    # Sanity check: verify our preprocessing reproduces the already-exported CIFAR-10 test logits
+    # Verify preprocessing matches previously exported CIFAR-10 test logits before running on CIFAR-10.1.
     check_dir = run_dir("cifar10", "joint", 0, args.cifar_dir)
     check_model = load_model(MultiExitResNet20(10), os.path.join(check_dir, "model.pt")).eval()
     test_images, _ = cifar_arrays("cifar10", "test", args.cifar_data)
@@ -37,7 +35,6 @@ def main():
     print(f"pipeline check (cifar10/joint/seed0): max |diff| {float(np.abs(check_logits - saved_logits).max()):.2e}, "
           f"argmax match {float((check_logits.argmax(-1) == saved_logits.argmax(-1)).mean()):.4f}")
 
-    # Export logits on the 2,000 CIFAR-10.1 images for all 12 CIFAR-10 networks
     for regime in REGIMES:
         for seed in SEEDS:
             network_dir = run_dir("cifar10", regime, seed, args.cifar_dir)

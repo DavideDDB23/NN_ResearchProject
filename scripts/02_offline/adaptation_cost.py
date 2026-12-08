@@ -1,7 +1,8 @@
-# Compute cost and payback of offline head adaptation (M8b) at severity 3:
-# measures L-BFGS closure evaluations on 3 domains (frost, gaussian_noise, jpeg_compression, severity 3, joint, seed 0)
-# and compares total extra compute (training + 4,000 adaptation inputs incremental over M2) against M8b - M2 gain.
-# Usage: python scripts/02_offline/adaptation_cost.py
+"""Estimate offline compute cost and payback horizon of head adaptation (`M8b`) at severity 3.
+
+Measures L-BFGS closure MACs on three `joint` seed-0 domains and compares them
+against mean `M8b - M2` savings across all seed-0 regimes on splits 0..2.
+"""
 
 import argparse
 import os
@@ -22,7 +23,7 @@ N_ADAPT, N_HEADS_ROWS = 4000, 3000
 
 
 def domain_cost(dataset, regime, corruption, severity):
-    # Count L-BFGS closure evaluations across all 8 heads x 5 L2 values and convert them to full-network MACs
+    """Count L-BFGS closure evaluations across 8 heads and `L2_GRID` and convert to plain-backbone MACs."""
     network_dir = run_dir(dataset, regime, 0)
     rows = make_splits(1)[0][0][:N_HEADS_ROWS]
     logits = load_logits(dataset, regime, 0, corruption, severity)
@@ -40,7 +41,7 @@ def domain_cost(dataset, regime, corruption, severity):
             _, _, count = fit_head(block_tensor, teacher, source_weight, source_bias, l2)
             evaluations.append(count)
     dims = np.repeat(FEATURE_DIMS, len(L2_GRID))
-    # Each closure runs forward + backward through a linear layer (2 * n_rows * in_dim * n_classes MACs)
+    # Count linear forward plus weight-gradient backward MACs; omits held-out L2 checks and softmax/KL ops.
     macs = sum(count * 2 * len(rows) * dim * logits.shape[2] for count, dim in zip(evaluations, dims))
     return {
         "dataset": dataset,
@@ -63,6 +64,7 @@ def main():
     torch.set_num_threads(1)
 
     results = pd.read_csv(args.results, dtype={"l2": str})
+    # Pair M2 and M8b on the common seed-0 splits (0..2) at severity 3.
     seed0_sev3 = results[(results.seed == 0) & results.split.isin([0, 1, 2]) & (results.severity == 3)]
     costs = []
     paybacks = []
@@ -78,8 +80,7 @@ def main():
         savings_m2 = float(subset[subset.method == "M2"].savings.mean())
         savings_m8b = float(subset[subset.method == "M8b"].savings.mean())
         gain = savings_m8b - savings_m2
-        # Incremental payback: extra compute over M2 to run exit 9 on the 4,000 adapt images plus head training,
-        # divided by the steady-state per-input saving gain (M8b - M2).
+        # Incremental adaptation cost counts only the extra MACs beyond M2 needed to reach exit 9 on 4,000 inputs.
         exit9_fraction = RESNET20_EXIT_MACS[dataset][-1] / RESNET20_FULL_MACS[dataset]
         incremental_adapt = N_ADAPT * (exit9_fraction - (1.0 - savings_m2))
         full_adapt = N_ADAPT * exit9_fraction

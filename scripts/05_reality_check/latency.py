@@ -1,6 +1,8 @@
-# Real batch-1 eager latency of ResNet-20 (joint, seed 0) on CPU (1 thread) and MPS, compared with the MAC savings
-# on clean test data and of M2 at severity 3 (mean over the 15 standard corruptions).
-# Usage (run with the machine idle): python scripts/05_reality_check/latency.py
+"""Measure batch-1 PyTorch eager latency per exit path and compare it with MAC savings.
+
+Estimates policy latency by weighting per-exit median timings on one image
+against clean and severity-3 recalibrated exit histograms.
+"""
 
 import argparse
 import time
@@ -17,7 +19,7 @@ from eesavings.train import load_model
 
 
 def plain_forward(model, image):
-    # ResNet-20 without the exit heads
+    """Run the plain ResNet-20 backbone without evaluating any intermediate exit head."""
     out = F.relu(model.bn1(model.conv1(image)))
     for block in model.blocks():
         out = block(out)
@@ -25,25 +27,26 @@ def plain_forward(model, image):
 
 
 def forward_until_exit(model, image, exit_index):
-    # Runs the network up to exit `exit_index` (8 = the whole network), computing the softmax score of every head
-    # on the way as a real early exit does
+    """Run one image up to 0-indexed `exit_index` (`8` = exit 9), timing intermediate head checks."""
     out = F.relu(model.bn1(model.conv1(image)))
     for index, block in enumerate(model.blocks()):
         out = block(out)
         if index < 8:
             head = model.heads[index]
             score = F.softmax(head.classifier(head.features(out)), dim=1).max().item()
-            if index == exit_index or score > 2.0:  # score > 2 is never true: it only times the threshold test
+            # `score > 2.0` is never true; it keeps the host-side threshold comparison in the timed path.
+            if index == exit_index or score > 2.0:
                 return index
     return model.fc(F.avg_pool2d(out, out.size(3)).flatten(1)).argmax(1).item()
 
 
 def median_time_ms(device, warmup, reps, function, *arguments):
-    # Median time of function(*arguments) in milliseconds, after `warmup` calls that are not timed
+    """Return median wall-clock duration in milliseconds over `reps` calls after `warmup` runs."""
     for _ in range(warmup):
         function(*arguments)
     times = []
     for _ in range(reps):
+        # Synchronize MPS before and after timing so asynchronous GPU kernels are fully accounted for.
         if device == "mps":
             torch.mps.synchronize()
         start = time.perf_counter()
@@ -55,7 +58,7 @@ def median_time_ms(device, warmup, reps, function, *arguments):
 
 
 def exit_histogram(logits, threshold):
-    # Share of the inputs that leave at each of the 9 exits
+    """Return the fraction of inputs leaving at each 0-indexed exit `0..8` at `threshold`."""
     scores, _ = tables(logits)
     above = scores > threshold
     exits = np.where(above.any(axis=1), above.argmax(axis=1), 8)
@@ -63,8 +66,7 @@ def exit_histogram(logits, threshold):
 
 
 def exit_histograms(dataset, cifar_dir):
-    # Exits of the UCB threshold on clean data, and mean exits of M2 (UCB recalibrated on each corruption) at
-    # severity 3
+    """Return clean and mean severity-3 recalibrated exit histograms on the 5,000/5,000 split."""
     calibration_rows, stream_rows = half_pools()
     clean = load_logits(dataset, "joint", 0, cifar_dir=cifar_dir)
     clean_histogram = exit_histogram(clean[stream_rows], ucb_lambda(clean[calibration_rows]))
@@ -83,6 +85,7 @@ def main():
     parser.add_argument("--data-dir", default="data")
     args = parser.parse_args()
 
+    # Pin CPU execution to one thread for repeatable single-input timing.
     torch.set_num_threads(1)
     devices = ["cpu", "mps"] if torch.backends.mps.is_available() else ["cpu"]
     for dataset, n_classes in [("cifar10", 10), ("cifar100", 100)]:

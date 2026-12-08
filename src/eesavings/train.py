@@ -1,13 +1,8 @@
-# Training of the multi exit ResNet20 with the regimes of Kubaty et al. 2025 (section 2):
-#   phase "backbone": backbone and exit 9 only, cross entropy of the final exit
-#   phase "all":      the whole network, mean of the cross entropies of the 9 exits
-#   phase "all_sd":   as "all", with self distillation from exit 9 to the other exits
-#   phase "heads":    backbone and exit 9 frozen (BatchNorm included), mean of the cross entropies of exits 1..8
-# Regimes: joint = all, joint_sd = all_sd, disjoint = backbone + heads, mixed = backbone + all.
-# Every regime gets the same total number of epochs (2 x epochs), as in scripts/regimes_resnet.py of
-# Kubaty et al.; the backbone phase is shared by disjoint and mixed of the same seed.
-# Recipe of He et al. 2016 for every phase: SGD with lr 0.1, momentum 0.9, weight decay 1e-4, batch 128,
-# lr divided by 10 at 50% and 75% of the phase. The model of the last epoch is kept.
+"""Train multi-exit ResNet-20 models under four exit training regimes.
+
+Each regime runs for `2 * epochs` total epochs, with `disjoint` and `mixed`
+sharing the phase-1 backbone checkpoint per dataset and seed.
+"""
 
 import csv
 import os
@@ -19,39 +14,39 @@ import torch.nn.functional as F
 REGIMES = ["joint", "disjoint", "mixed", "joint_sd"]
 PHASES = ["backbone", "all", "all_sd", "heads"]
 
+# SGD schedule parameters for every training phase.
 LR = 0.1
 MOMENTUM = 0.9
 WEIGHT_DECAY = 1e-4
 
-# self distillation (Zhang et al. 2019 use T = 3; the tau^2 factor is from Hinton et al. and Phuong and Lampert 2019)
+# Self-distillation protocol parameters.
 SD_ALPHA = 0.5
 SD_TAU = 3.0
 
 
-# ---------------- losses ----------------
-
 def joint_loss(logits, labels, exits=None):
-    # mean of the cross entropies of the chosen exits (all of them by default); logits (B, L, C)
+    """Return the mean cross-entropy across the selected exits, or all exits by default."""
     if exits is None:
         exits = range(logits.shape[1])
     return torch.stack([F.cross_entropy(logits[:, exit_index], labels) for exit_index in exits]).mean()
 
 
 def self_distillation_loss(logits, labels, alpha=SD_ALPHA, tau=SD_TAU):
-    # exits 1..8: (1 - alpha) * CE + alpha * tau^2 * KL(teacher || exit), the teacher is exit 9 and is detached;
-    # exit 9: CE only. Mean over the 9 exits, like joint_loss.
+    """Return the mean loss over all exits with KL distillation from exit 9 to exits 1..8."""
+    # Detach exit 9 so distillation gradients do not pull the teacher towards weaker early exits.
     teacher = F.softmax(logits[:, -1].detach() / tau, dim=1)
     losses = []
     for exit_index in range(logits.shape[1] - 1):
         cross_entropy = F.cross_entropy(logits[:, exit_index], labels)
         distillation = F.kl_div(F.log_softmax(logits[:, exit_index] / tau, dim=1), teacher, reduction="batchmean")
+        # Multiply KL by tau^2 to restore gradient scale after temperature scaling.
         losses.append((1 - alpha) * cross_entropy + alpha * tau ** 2 * distillation)
     losses.append(F.cross_entropy(logits[:, -1], labels))
     return torch.stack(losses).mean()
 
 
 def phase_loss(phase, logits, labels):
-    # Dispatch the loss for each training phase (backbone = exit 9 only, heads = exits 1..8, all/all_sd = all 9)
+    """Compute the training loss for one regime phase (`backbone`, `all`, `all_sd`, or `heads`)."""
     n_exits = logits.shape[1]
     if phase == "backbone":
         return F.cross_entropy(logits[:, -1], labels)
@@ -65,7 +60,6 @@ def phase_loss(phase, logits, labels):
 
 
 def phase_parameters(model, phase):
-    # parameters updated in each phase (the unused confidence units get no gradient here)
     if phase == "backbone":
         return model.backbone_parameters()
     if phase == "heads":
@@ -73,10 +67,8 @@ def phase_parameters(model, phase):
     return list(model.parameters())
 
 
-# ---------------- training loop ----------------
-
 def accuracy_per_exit(model, loader, device):
-    # Top-1 validation accuracy of every exit 1..9 over `loader`
+    """Return top-1 accuracy for each exit 1..9 over `loader`."""
     model.eval()
     correct, total = None, 0
     with torch.no_grad():
@@ -90,20 +82,20 @@ def accuracy_per_exit(model, loader, device):
 
 
 def train_phase(model, phase, train_loader, val_loader, epochs, device, log_path=None, seed=None):
-    # trains `model` for `epochs` epochs; after each epoch evaluates every exit on the val set and logs it
+    """Train `model` for one phase, logging per-exit validation accuracy after every epoch."""
     assert phase in PHASES, phase
     if seed is not None:
-        # Give each phase its own random stream so phase 2 of mixed does not replay the exact batches of phase 1;
-        # run_trainings.py trains the backbone in its own process so DataLoader workers start cleanly.
+        # Offset the seed by phase so phase 2 of `mixed` does not replay phase-1 mini-batch order.
         phase_seed = 1000 * seed + PHASES.index(phase)
         torch.manual_seed(phase_seed)
         if getattr(train_loader, "generator", None) is not None:
             train_loader.generator.manual_seed(phase_seed)
     if phase == "heads":
-        model.freeze_backbone()  # no gradient for the backbone, and its BatchNorm stays in eval mode
+        # Freeze backbone weights and keep backbone BatchNorm statistics fixed during head training.
+        model.freeze_backbone()
     parameters = [parameter for parameter in phase_parameters(model, phase) if parameter.requires_grad]
     optimizer = torch.optim.SGD(parameters, lr=LR, momentum=MOMENTUM, weight_decay=WEIGHT_DECAY)
-    # lr divided by 10 at 50% and 75% of the phase (at least after the first epoch, for very short test runs)
+    # Decay the learning rate at 50% and 75% of the phase, clamped to >= 1 for short smoke runs.
     milestones = [max(1, epochs // 2), max(1, (3 * epochs) // 4)]
     scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=milestones, gamma=0.1)
     rows = []
@@ -146,7 +138,7 @@ def write_log(rows, path):
 
 
 def save_model(model, path):
-    # write to a temporary file first, so an interrupted run never leaves a half written model.pt
+    # Replace atomically so an interrupted run never leaves a truncated checkpoint.
     temporary_path = path + ".tmp"
     torch.save(model.state_dict(), temporary_path)
     os.replace(temporary_path, path)
@@ -158,7 +150,7 @@ def load_model(model, path):
 
 
 def train_backbone(make_model, train_loader, val_loader, epochs, device, backbone_dir, seed=None):
-    # phase 1, shared by disjoint and mixed of the same seed: trained once and saved in backbone_dir
+    """Train and save the shared phase-1 backbone checkpoint if it does not already exist."""
     backbone_path = os.path.join(backbone_dir, "model.pt")
     if os.path.exists(backbone_path):
         print("skip", backbone_dir, "(already trained)")
@@ -171,9 +163,7 @@ def train_backbone(make_model, train_loader, val_loader, epochs, device, backbon
 
 
 def train_regime(make_model, regime, train_loader, val_loader, epochs, device, run_dir, backbone_dir, seed=None):
-    # Trains one regime with equal total budget (2 * epochs): joint/joint_sd run one 2*epochs phase, while
-    # disjoint (backbone + frozen-backbone heads) and mixed (backbone + full network) run two epochs-long phases.
-    # Skips if run_dir/model.pt already exists; make_model() must return a freshly initialized CPU network.
+    """Train one regime for `2 * epochs` total epochs, reusing saved checkpoints when present."""
     assert regime in REGIMES, regime
     model_path = os.path.join(run_dir, "model.pt")
     if os.path.exists(model_path):

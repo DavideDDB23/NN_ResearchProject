@@ -1,16 +1,15 @@
-# Data, external repos, generated pipeline outputs and archival documents stay out of git
+# Exclude datasets, generated outputs, and external repos from git.
 /data/
 /outputs/
-/documenti/
 /third_party/
 
-# Python
+# Python build and cache files.
 __pycache__/
 *.py[cod]
 *.egg-info/
 .ipynb_checkpoints/
 
-# Large binaries and logs
+# Generated binaries, checkpoints, arrays, and logs.
 *.log
 *.zip
 *.p
@@ -20,6 +19,6 @@ __pycache__/
 *.pt
 *.pth
 
-# OS / editors
+# Operating system and editor files.
 .DS_Store
 .vscode/

@@ -1,12 +1,4 @@
-# Regenerate all 6 figures of the final report in docs/figures/ in one command:
-#   fig1_savings_by_method.png         Offline savings vs severity for M1, M2, M8b (outputs/offline/results.csv)
-#   fig2_consistency_decomposition.png E1/E2/E3 decomposition of M2 consistency risk vs exit-9 acc (outputs/diagnosis/)
-#   fig3_regime_frontier_inversion.png Regime accuracy-compute frontier on CIFAR-100 sev 3 (outputs/diagnosis/)
-#   fig4_bn_vs_heads_frontier.png      BN vs head adaptation frontier, seed 0 split 0 (outputs/diagnosis/bn_vs_heads/)
-#   fig5_online_step_shift.png         Online step shift at sev 3 (outputs/online/step_shift/)
-#   fig6_online_return_to_clean.png    Online return to clean at sev 3 (outputs/online/return_to_clean/)
-#
-# Usage: python scripts/06_figures/make_figures.py [--out-dir docs/figures]
+"""Regenerate all six figures in `docs/figures/` from saved pipeline outputs."""
 
 import argparse
 import glob
@@ -61,11 +53,8 @@ def first_item(entry):
     return entry[0]
 
 
-# ---------------- Figure 1: Offline savings vs severity (M1, M2, M8b) ----------------
-
 def fig1_offline_savings(out_dir, results_path="outputs/offline/results.csv"):
-    # Figure 1: offline MAC savings vs severity (0 = clean, 1..5) for M1, M2, and M8b across all 2 datasets x 4 regimes.
-    # Reads outputs/offline/results.csv; M8b is drawn as M2 plus the paired M8b - M2 gain on matched splits.
+    """Plot Figure 1: offline MAC savings versus severity across datasets and regimes."""
     results = pd.read_csv(results_path, dtype={"l2": str})
     filtered = results[(results.score == "max_softmax") & np.isclose(results.eps, EPS)].copy()
     clean = filtered[filtered.method == "clean"].groupby(["dataset", "regime", "seed"]).savings.mean()
@@ -89,6 +78,7 @@ def fig1_offline_savings(out_dir, results_path="outputs/offline/results.csv"):
                 })
     table = pd.DataFrame(rows).groupby(["dataset", "regime", "method", "severity"]).value.mean().reset_index()
 
+    # Plot M8b as the 5-split M2 mean plus the paired M8b - M2 gain on matched 3-split rows.
     key = ["dataset", "regime", "seed", "corruption", "severity", "split"]
     m8b = filtered[filtered.method == "M8b"].set_index(key).savings
     m2 = filtered[filtered.method == "M2"].set_index(key).savings
@@ -140,11 +130,8 @@ def fig1_offline_savings(out_dir, results_path="outputs/offline/results.csv"):
     print("saved", path)
 
 
-# ---------------- Figure 2: Consistency risk decomposition ----------------
-
 def fig2_consistency_decomposition(out_dir, cons_dir="outputs/diagnosis/consistency"):
-    # Figure 2: stacked E1/E2/E3 shares of M2 consistency risk vs severity with exit-9 accuracy overlaid.
-    # Reads outputs/diagnosis/consistency/*.csv (12 networks per dataset x 15 corruptions).
+    """Plot Figure 2: stacked E1, E2, and E3 shares of realized consistency risk with exit-9 accuracy."""
     consistency = pd.concat([pd.read_csv(path) for path in sorted(glob.glob(f"{cons_dir}/*.csv"))], ignore_index=True)
     consistency = consistency[(consistency.method == "M2_cons") & np.isclose(consistency.eps, EPS)].copy()
     consistency["dataset"] = consistency.network.str.extract(r"^(cifar10|cifar100)_")[0]
@@ -192,14 +179,13 @@ def fig2_consistency_decomposition(out_dir, cons_dir="outputs/diagnosis/consiste
     print("saved", path)
 
 
-# ---------------- Figure 3: Regime frontier inversion (CIFAR-100 sev 3) ----------------
-
 def end_labels(ax, ends, min_gap):
-    # Place non-overlapping right-margin labels aligned to the final y-values of plotted curves
+    """Draw right-margin curve labels spaced by at least `min_gap` in data y-coordinates."""
     ordered = sorted(ends, key=first_item)
     positions = [entry[0] for entry in ordered]
     for index in range(1, len(positions)):
         positions[index] = max(positions[index], positions[index - 1] + min_gap)
+    # Center the separated label stack around the original mean y-value.
     shift = np.mean([entry[0] for entry in ordered]) - np.mean(positions)
     transform = blended_transform_factory(ax.transAxes, ax.transData)
     for (_, name, color, linestyle), y_pos in zip(ordered, positions):
@@ -212,8 +198,7 @@ def end_labels(ax, ends, min_gap):
 def fig3_regime_frontier(
     out_dir, frontier_path="outputs/diagnosis/frontier.csv", cons_dir="outputs/diagnosis/consistency"
 ):
-    # Figure 3: accuracy-savings curves of the 4 training regimes on CIFAR-100 severity 3 with M2 certified diamonds.
-    # Reads outputs/diagnosis/frontier.csv and outputs/diagnosis/consistency/cifar100_*.csv.
+    """Plot Figure 3: CIFAR-100 severity-3 accuracy-savings frontiers and certified points."""
     levels = [0.1, 0.2, 0.3, 0.4, 0.5]
     columns = [f"acc@{level}" for level in levels]
     frontier = pd.read_csv(frontier_path)
@@ -251,11 +236,8 @@ def fig3_regime_frontier(
     print("saved", path)
 
 
-# ---------------- Figure 4: BN vs head adaptation frontier ----------------
-
 def fig4_bn_vs_heads(out_dir, bn_dir="outputs/diagnosis/bn_vs_heads"):
-    # Figure 4: accuracy vs compute cost (1 - savings) for M2, head adaptation, BN adaptation, and combined BN+heads.
-    # Reads outputs/diagnosis/bn_vs_heads/{runs,curves} (seed 0, joint and joint_sd, split 0, severities 3 and 5).
+    """Plot Figure 4: accuracy versus compute cost frontiers for BN and head adaptation."""
     key_cols = ["dataset", "regime", "seed", "corruption", "severity", "split"]
     frontier_configs = ["m2", "head_grid_n4000", "head_k10_n1000", "bn_n4000", "c_head_grid_n4000"]
     runs = pd.concat([pd.read_csv(path) for path in sorted(glob.glob(f"{bn_dir}/runs/*.csv"))], ignore_index=True)
@@ -308,10 +290,8 @@ def fig4_bn_vs_heads(out_dir, bn_dir="outputs/diagnosis/bn_vs_heads"):
     print("saved", path)
 
 
-# ---------------- Figures 5 & 6: Online streams ----------------
-
 def load_online_curves(folder, methods, severity=3):
-    # Average per-block (BLOCK = 100 inputs) net savings and consistency risk over all networks and corruptions
+    """Average saved 100-input net-savings and consistency-risk curves over models and corruptions."""
     grouped = {}
     for path in glob.glob(f"{folder}/curves/*.npz"):
         match = CURVE_PATTERN.match(os.path.basename(path))
@@ -333,19 +313,19 @@ def load_online_curves(folder, methods, severity=3):
 
 
 def coarse(values):
-    # Re-bin saved 100-input blocks (BLOCK) into 500-input bins (STEP) for smoother stream curves
+    """Average 100-input curve blocks into `STEP`-input bins for plotting."""
     factor = STEP // BLOCK
     return values[:len(values) // factor * factor].reshape(-1, factor).mean(axis=1)
 
 
 def window_mean(values, start, end):
-    # Mean of a BLOCK-binned curve over stream inputs [start, end)
+    """Return the mean of a `BLOCK`-binned series over stream indices `[start, end)`."""
     return float(values[start // BLOCK: end // BLOCK].mean())
 
 
 def stream_figure(curves, methods, events, shade, shade_text, shade_where, label_window, risk_ylim, path,
                   label_gap, height=4.0):
-    # Shared 2x2 template for Figures 5 and 6: consistency risk (top) and net savings (bottom) for CIFAR-10 / CIFAR-100
+    """Render a 2x2 online-stream figure with consistency risk on top and net savings below."""
     with plt.rc_context(PLOT_RC):
         fig, axes = plt.subplots(2, 2, figsize=(7.6, height), sharex=True)
         n_inputs = len(next(iter(curves.values()))["net"]) * BLOCK
@@ -396,7 +376,7 @@ def stream_figure(curves, methods, events, shade, shade_text, shade_where, label
 
 
 def fig5_step_shift(out_dir, online_dir="outputs/online"):
-    # Figure 5: online step shift at severity 3 (10k clean + 30k shifted); reads outputs/online/step_shift/curves/
+    """Plot Figure 5: online step-shift risk and net savings at severity 3."""
     methods = ["M1", "M2", "M4", "M4h", "M7w", "M7wgd"]
     curves = load_online_curves(f"{online_dir}/step_shift", methods, severity=3)
     stream_figure(
@@ -407,7 +387,7 @@ def fig5_step_shift(out_dir, online_dir="outputs/online"):
 
 
 def fig6_return_to_clean(out_dir, online_dir="outputs/online"):
-    # Figure 6: online return to clean at sev 3 (10k clean, 15k shift, 15k clean); reads outputs/online/return_to_clean/
+    """Plot Figure 6: online return-to-clean risk and net savings at severity 3."""
     methods = ["M4", "M7w", "M7wg", "M7wgd"]
     curves = load_online_curves(f"{online_dir}/return_to_clean", methods, severity=3)
     stream_figure(

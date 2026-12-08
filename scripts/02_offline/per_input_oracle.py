@@ -1,6 +1,8 @@
-# Per-input oracle savings vs M2 at severity 3 (24 networks, 15 standard corruptions, 5 splits).
-# Each input leaves at the earliest exit that agrees with exit 9 (consistency risk = 0).
-# Usage: python scripts/02_offline/per_input_oracle.py
+"""Compute per-input oracle MAC savings versus `M2` at severity 3.
+
+The oracle exits each input at the earliest 0-indexed exit matching exit 9,
+giving an upper bound on zero-disagreement savings that ignores correctness.
+"""
 
 import argparse
 import os
@@ -24,7 +26,7 @@ def main():
         fractions = fractions_of(dataset)
         for corruption in CORRUPTIONS:
             predictions = load_logits(dataset, regime, seed, corruption, 3).argmax(axis=2)
-            # argmin on booleans returns the first False: the earliest 0-based exit matching exit 9 (always exists)
+            # argmin on booleans returns the first False, i.e. the earliest 0-indexed exit matching exit 9.
             first_agree = (predictions != predictions[:, -1:]).argmin(axis=1)
             for split_index, (_, _, eval_rows) in enumerate(splits):
                 rows.append({

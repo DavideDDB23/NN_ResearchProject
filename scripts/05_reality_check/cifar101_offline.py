@@ -1,9 +1,8 @@
-# Offline evaluation on CIFAR-10.1 (natural shift) across the 12 CIFAR-10 networks:
-#   M1    clean UCB threshold applied to CIFAR-10.1
-#   M2    UCB on one half (1,000 images), evaluated on the other half, both folds, against the same protocol on
-#         1,000 + 1,000 clean images
-#   maps  per-class vector scaling fitted on one half, gain at the empirical oracle threshold on the other half
-# Usage: python scripts/05_reality_check/cifar101_offline.py
+"""Evaluate clean-threshold transfer, two-fold recalibration, and offline logit maps on CIFAR-10.1.
+
+Recalibrated comparisons match the 1,000-image CIFAR-10.1 fold size on clean
+CIFAR-10 so WSR sample sizes stay comparable.
+"""
 
 import argparse
 
@@ -16,7 +15,7 @@ FRACTIONS = fractions_of("cifar10")
 
 
 def savings_and_risk(logits, threshold, scale=None, bias=None):
-    # Savings (1 - mean cost fraction) and consistency risk (disagreement with exit 9) at one threshold
+    """Return MAC savings relative to plain ResNet-20 and consistency risk at `threshold`."""
     scores, predictions = tables(logits, scale, bias)
     above = scores > threshold
     exits = np.where(above.any(axis=1), above.argmax(axis=1), 8)
@@ -25,14 +24,14 @@ def savings_and_risk(logits, threshold, scale=None, bias=None):
 
 
 def two_folds(half_a, half_b):
-    # Calibrates on one half and evaluates on the other, in both directions. Returns the M2 savings and risk and the
-    # savings gained by the maps at the oracle threshold (largest savings with empirical risk <= EPS)
+    """Run two-fold recalibration and measure offline map gain at the evaluation-fold oracle threshold."""
     m2_savings, m2_risks, map_gains = [], [], []
     for calibration, evaluation in [(half_a, half_b), (half_b, half_a)]:
         savings, risk = savings_and_risk(evaluation, ucb_lambda(calibration))
         m2_savings.append(savings)
         m2_risks.append(risk)
         uniform = np.ones(len(evaluation))
+        # Compare plain and mapped logits at their best empirical thresholds (risk <= EPS) on evaluation.
         plain = savings_and_risk(evaluation, restart_lambda(evaluation, uniform, FRACTIONS, None, None))[0]
         scale, bias, _ = fit_vector_scaling(calibration)
         oracle_threshold = restart_lambda(evaluation, uniform, FRACTIONS, scale, bias)

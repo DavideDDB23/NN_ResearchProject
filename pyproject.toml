@@ -1,3 +1,4 @@
+# Package metadata for editable installation of the eesavings core library.
 [build-system]
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
@@ -7,6 +8,7 @@ name = "eesavings"
 version = "0.1.0"
 description = "Compute savings of risk-controlled early-exit networks under distribution shift"
 requires-python = ">=3.10"
+# Keep base dependencies minimal so analysis helpers import without requiring PyTorch.
 dependencies = ["numpy", "scipy"]
 
 [tool.setuptools.packages.find]

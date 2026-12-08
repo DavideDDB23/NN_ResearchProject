@@ -1,8 +1,8 @@
-# Offline evaluation under shift (M1, M2, M8b) at eps = 0.05, delta = 0.1, max softmax score, 15 standard corruptions.
-# Runs all 24 networks in a single pass (recomputing CIFAR-C head features on the fly when not cached on disk, i.e.,
-# seeds 1 and 2). Skips networks whose per-network CSV already exists unless --force.
-#
-# Usage: python scripts/02_offline/run_offline.py [--workers 4] [--runs outputs/cifar/cifar10/joint/seed0 ...] [--force]
+"""Evaluate offline threshold transfer, recalibration, and head adaptation on CIFAR-C.
+
+Writes `outputs/offline/results.csv` using 5 splits for threshold baselines and
+3 splits for offline head adaptation by default.
+"""
 
 import argparse
 import glob
@@ -21,7 +21,8 @@ from eesavings.scores import max_softmax
 from eesavings.train import load_model
 
 EPS, DELTA = 0.05, 0.1
-N_ADAPT_HEADS = 3000  # 3,000 rows fit the heads; the remaining 1,000 choose L2
+# Split the 4,000 adaptation rows into 3,000 fit rows and 1,000 L2-selection rows.
+N_ADAPT_HEADS = 3000
 
 
 def run_file(runs_dir, network_dir):
@@ -29,7 +30,7 @@ def run_file(runs_dir, network_dir):
 
 
 def corruption_features(model, dataset, corruption, data_dir, device):
-    # Recompute float16 pooled-head features across all 5 severities for networks without cached features (seeds 1-2)
+    """Compute float16 pooled head features across all 5 severities when not cached on disk."""
     images, _ = load_cifar_c(dataset, corruption, data_dir)
     features = np.zeros((len(images), N_TEST, sum(FEATURE_DIMS)), dtype=np.float16)
     for severity_index in range(len(images)):
@@ -40,8 +41,9 @@ def corruption_features(model, dataset, corruption, data_dir, device):
 
 
 def analyse_run(job):
-    # Evaluate clean, M1, M2, and M8b over all 15 standard corruptions and 5 severities for one trained network
+    """Run all offline evaluations for one trained model and write its CSV atomically."""
     network_dir, n_trials, n_adapt_trials, runs_dir, data_dir = job
+    # Limit intra-op threads to avoid CPU oversubscription across worker processes.
     torch.set_num_threads(1)
     dataset, regime, seed = network_dir.rstrip(os.sep).split(os.sep)[-3:]
     info = {"dataset": dataset, "regime": regime, "seed": int(seed[4:])}
@@ -65,7 +67,7 @@ def analyse_run(job):
             **result,
         })
 
-    # Clean calibration (reused by M1 on every shifted domain)
+    # Calibrate the clean threshold once per split and reuse it across shifted domains.
     test_logits = np.load(f"{preds_dir}/test_logits.npy")
     losses, exits = consistency_losses(test_logits, max_softmax(test_logits))
     clean_threshold_index = {}
@@ -89,14 +91,14 @@ def analyse_run(job):
             logits = np.asarray(corruption_logits[severity - 1])
             features = np.asarray(all_features[severity - 1])
             losses, exits = consistency_losses(logits, max_softmax(logits))
-            # M1 keeps the clean threshold; M2 recalibrates lambda on the shifted cal split
+            # Compare the fixed clean threshold against threshold recalibration on shifted cal_rows.
             for split_index, (_, cal_rows, eval_rows) in enumerate(splits):
                 record("M1", corruption, severity, split_index,
                        measure(losses, exits, clean_threshold_index[split_index], eval_rows, fractions))
                 threshold_index = ucb_index_fast(losses[:, cal_rows], EPS, DELTA)
                 record("M2", corruption, severity, split_index,
                        measure(losses, exits, threshold_index, eval_rows, fractions))
-            # M8b re-fits heads 1..8 on adapt_rows (3,000 fit + 1,000 L2 val), then recalibrates lambda on cal_rows
+            # Fit exits 1..8 on adapt_rows and recalibrate the threshold on disjoint cal_rows.
             for split_index, (adapt_rows, cal_rows, eval_rows) in enumerate(splits[:n_adapt_trials]):
                 heads_rows = adapt_rows[:N_ADAPT_HEADS]
                 held_out_rows = adapt_rows[N_ADAPT_HEADS:]

@@ -1,7 +1,8 @@
-# Exports the val, test and 19 CIFAR-C logits of every trained network into <network>/preds/. The seed-0 networks
-# also save the head features of the 15 standard CIFAR-C corruptions (~6.5 GB per network). Networks without a
-# model.pt or with a metrics.json (already exported) are skipped.
-# Usage: python scripts/01_setup/export_outputs.py
+"""Export clean validation, clean test, and 19 CIFAR-C logits for every trained model.
+
+Seed-0 models also cache float16 pooled head features for the 15 standard
+corruptions (~6.5 GB per model); seeds 1 and 2 recompute them on demand.
+"""
 
 import argparse
 import json
@@ -16,13 +17,12 @@ from eesavings.train import load_model
 
 
 def accuracy_from_logits(logits, labels):
-    # Top-1 accuracy of each exit 1..9 from logits (..., N, 9, C)
+    """Return rounded top-1 accuracies for exits 1..9 from `(..., N, 9, C)` logits."""
     return (logits.argmax(axis=-1) == labels[..., None]).mean(axis=-2).round(4).tolist()
 
 
 def export_network(network_dir, dataset, data_dir, device, save_features):
-    # Save val/test/CIFAR-C logits once so all offline, diagnosis, and online analyses run without re-running the CNN.
-    # For seed 0 we also cache float16 pooled-head features on the 15 standard corruptions (needed by M8b/BN analyses).
+    """Run forward passes for one checkpoint and save logits, MACs, metrics, and optional features."""
     model = load_model(MultiExitResNet20(NUM_CLASSES[dataset]), os.path.join(network_dir, "model.pt"))
     model = model.to(device).eval()
     out = os.path.join(network_dir, "preds")
@@ -47,6 +47,7 @@ def export_network(network_dir, dataset, data_dir, device, save_features):
         logits = result[0].reshape(*shape, N_EXITS, -1)
         np.save(os.path.join(out, "cifar_c", f"{corruption}_logits.npy"), logits)
         if with_features:
+            # Store pooled features in float16 to keep disk usage around 6.5 GB per seed-0 model.
             np.save(os.path.join(out, "cifar_c", f"{corruption}_features.npy"),
                     result[2].astype(np.float16).reshape(*shape, -1))
         metrics["cifar_c"][corruption] = accuracy_from_logits(logits, np.tile(labels, (len(SEVERITIES), 1)))
@@ -74,6 +75,7 @@ def main():
                 network_dir = run_dir(dataset, regime, seed, args.cifar_dir)
                 if not os.path.exists(os.path.join(network_dir, "model.pt")):
                     continue
+                # Treat metrics.json as the completion marker written at the end of export_network.
                 if os.path.exists(os.path.join(network_dir, "metrics.json")):
                     continue
                 print("export", network_dir, flush=True)

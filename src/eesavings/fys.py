@@ -1,9 +1,8 @@
-# Fast yet Safe (Jazbec et al., NeurIPS 2024): risk control of an early-exit network with one shared threshold.
-#
-# Conventions:
-#   logits (N, L, C), confidences (N, L); exits are 1-indexed (1..L, L is the final exit).
-#   An input leaves at the first exit whose confidence is strictly above lambda.
-#   losses (K, N): row k is the k-th lambda of a DESCENDING grid (row 0 is lambda = 1, no early exit).
+"""Wrap Fast yet Safe risk-control routines with shared-threshold helpers.
+
+The imported upstream functions use 1-indexed exits (`1..L`), strict threshold
+comparisons (`confidence > threshold`), and descending threshold grids.
+"""
 
 from typing import Tuple
 
@@ -216,8 +215,10 @@ def find_first_gap(arr: np.array) -> int:
 # ---- Project helpers wrapping the imported Fast yet Safe functions above ----
 
 def rc_main_fast(losses, exits, eps_grid, rcp_types, loss_bound=1, n_trials=5, n_cal=100, delta=0.1, seed=42):
-    # Equivalent to rc_main in metodj/RC-EENN (rc/risk_control.py), but computes ucb_wsr once per trial
-    # instead of repeating it for every epsilon in eps_grid, and also returns the chosen threshold indices.
+    """Run Fast yet Safe risk-control trials, matching `rc_main` while reusing WSR bounds across `eps_grid`.
+
+    Returns per-method test risks, exit statistics, last-trial threshold indices, and all threshold indices.
+    """
     for rcp in rcp_types:
         assert rcp in ["ucb-wsr", "crc"], rcp
     assert losses.shape[0] == exits.shape[0]
@@ -233,11 +234,13 @@ def rc_main_fast(losses, exits, eps_grid, rcp_types, loss_bound=1, n_trials=5, n
         cal_losses = losses[:, cal_ids]
         test_means = losses[:, test_ids].mean(axis=1)
         if "ucb-wsr" in rcp_types:
+            # Compute WSR upper bounds once per trial because they do not depend on epsilon.
             ucbs = np.array([ucb_wsr(cal_losses[index], delta=delta, B=loss_bound) for index in range(n_thresholds)])
         for rcp in rcp_types:
             chosen_ids = []
             for eps in eps_grid:
                 if rcp == "ucb-wsr":
+                    # Use fixed-sequence testing from index 0 so the family-wise error stays bounded by delta.
                     chosen_ids.append(find_first_gap((ucbs < eps).nonzero()[0]))
                 else:
                     chosen_ids.append(int(crc_lam(cal_losses, eps, loss_bound=loss_bound)))
@@ -251,8 +254,7 @@ def rc_main_fast(losses, exits, eps_grid, rcp_types, loss_bound=1, n_trials=5, n
 
 
 def losses_and_exits(logits, targets, lambdas, risk_type, non_negative=False, conf=None):
-    # Equivalent to img_cls_main in metodj/RC-EENN (img_cls/utils.py), operating on in-memory logits
-    # and optionally accepting precomputed confidence scores.
+    """Evaluate Fast yet Safe loss and 1-indexed exit matrices `(K, N)` across `lambdas`."""
     if conf is None:
         conf = conf_measures(logits)
     predictions = np.argmax(logits, axis=2)

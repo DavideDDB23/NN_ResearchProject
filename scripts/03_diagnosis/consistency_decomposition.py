@@ -1,7 +1,8 @@
-# Decomposition of consistency risk (E1 harmful, E2 early exit right / exit 9 wrong, E3 both wrong, G = E1 - E2)
-# for M1_cons (clean threshold kept) and M2_cons (threshold recalibrated on target cal) at eps = 0.05, delta = 0.1,
-# max softmax score across all 24 networks (clean + 15 corruptions x 5 severities).
-# Usage: python scripts/03_diagnosis/consistency_decomposition.py [--workers 3] [--runs <dir> ...]
+"""Decompose offline consistency risk into `E1`, `E2`, `E3`, and net accuracy gap `G`.
+
+Uses ground-truth labels only post hoc to measure how much of the realized
+consistency risk corresponds to harmful disagreements (`E1`).
+"""
 
 import argparse
 import glob
@@ -20,11 +21,10 @@ EPS, DELTA = 0.05, 0.1
 
 
 def decompose_domain(logits, labels):
-    # Split consistency disagreement (exit != exit 9) into three disjoint events using labels for diagnosis only:
-    #   E1: early wrong, exit 9 right (harmful)
-    #   E2: early right, exit 9 wrong (helpful)
-    #   E3: both wrong on different classes
-    # and the net accuracy gap G = E1 - E2 = err(early) - err(exit 9).
+    """Split consistency disagreement across `LAMBDAS` into `E1`, `E2`, `E3`, and `G = E1 - E2`.
+
+    `E1` is early wrong and exit 9 right; `E2` is the reverse; `E3` is both wrong on different classes.
+    """
     predictions = logits.argmax(axis=2)
     confidences = softmax(logits, axis=-1).max(axis=2)
     exits = exits_all_lambdas(confidences)
@@ -47,7 +47,7 @@ def decompose_domain(logits, labels):
 
 
 def measure_threshold(domain_data, threshold_index, rows, fractions):
-    # Savings, consistency risk, E1/E2/E3 components, and net accuracy gap G at LAMBDAS[threshold_index] on `rows`
+    """Return savings, consistency risk, `E1`, `E2`, `E3`, and `G` at `LAMBDAS[threshold_index]` on `rows`."""
     chosen_exits = domain_data["exits"][threshold_index, rows]
     return {
         "lam": float(LAMBDAS[threshold_index]),
@@ -61,7 +61,7 @@ def measure_threshold(domain_data, threshold_index, rows, fractions):
 
 
 def run_network(job):
-    # Compute M1_cons and M2_cons decomposition across clean test and all 15x5 CIFAR-C domains for one network
+    """Compute fixed-threshold and recalibrated risk decompositions across clean and CIFAR-C domains."""
     network_dir, out_dir, force = job
     dataset = network_dir.rstrip(os.sep).split(os.sep)[-3]
     name = "_".join(network_dir.rstrip(os.sep).split(os.sep)[-3:])
@@ -119,6 +119,7 @@ def run_network(job):
                 })
             del domain_data
 
+    # Replace atomically so an interrupted run never leaves a partial per-network CSV.
     temporary_path = out_file + ".part"
     pd.DataFrame(rows).to_csv(temporary_path, index=False)
     os.replace(temporary_path, out_file)

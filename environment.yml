@@ -12,7 +12,5 @@ dependencies:
       - scipy
       - pandas
       - matplotlib
-      # Required by the static cost-aware exit rule in src/eesavings/scores.py.
       - scikit-learn>=1.8
-      # Install the local eesavings package from src/ in editable mode.
       - -e .

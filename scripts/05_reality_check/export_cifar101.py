@@ -28,23 +28,24 @@ def main():
     labels = np.load(os.path.join(args.data_dir, "cifar10.1_v6_labels.npy"), allow_pickle=False).astype(int)
     np.save(os.path.join(args.out_dir, "labels.npy"), labels)
 
-    # Sanity check against saved CIFAR-10 test logits
-    d0 = run_dir("cifar10", "joint", 0, args.cifar_dir)
-    m0 = load_model(MultiExitResNet20(10), os.path.join(d0, "model.pt")).eval()
+    # Sanity check: verify our preprocessing reproduces the already-exported CIFAR-10 test logits
+    check_dir = run_dir("cifar10", "joint", 0, args.cifar_dir)
+    check_model = load_model(MultiExitResNet20(10), os.path.join(check_dir, "model.pt")).eval()
     test_images, _ = cifar_arrays("cifar10", "test", args.cifar_data)
-    logits0, _ = predict(m0, test_images[:2000], "cifar10", "cpu")
-    saved = np.load(os.path.join(d0, "preds", "test_logits.npy"), mmap_mode="r")[:2000]
-    print(f"pipeline check (cifar10/joint/seed0): max |diff| {float(np.abs(logits0 - saved).max()):.2e}, "
-          f"argmax match {float((logits0.argmax(-1) == saved.argmax(-1)).mean()):.4f}")
+    check_logits, _ = predict(check_model, test_images[:2000], "cifar10", "cpu")
+    saved_logits = np.load(os.path.join(check_dir, "preds", "test_logits.npy"), mmap_mode="r")[:2000]
+    print(f"pipeline check (cifar10/joint/seed0): max |diff| {float(np.abs(check_logits - saved_logits).max()):.2e}, "
+          f"argmax match {float((check_logits.argmax(-1) == saved_logits.argmax(-1)).mean()):.4f}")
 
+    # Export logits on the 2,000 CIFAR-10.1 images for all 12 CIFAR-10 networks
     for regime in REGIMES:
         for seed in SEEDS:
-            d = run_dir("cifar10", regime, seed, args.cifar_dir)
-            model = load_model(MultiExitResNet20(10), os.path.join(d, "model.pt")).eval()
+            network_dir = run_dir("cifar10", regime, seed, args.cifar_dir)
+            model = load_model(MultiExitResNet20(10), os.path.join(network_dir, "model.pt")).eval()
             logits, _ = predict(model, images, "cifar10", "cpu")
             np.save(os.path.join(args.out_dir, f"{regime}_seed{seed}_logits.npy"), logits.astype(np.float32))
-            print(f"{regime} seed{seed}: exit 9 CIFAR-10.1 acc {float((logits[:, 8].argmax(-1) == labels).mean()):.4f}",
-                  flush=True)
+            accuracy = float((logits[:, 8].argmax(-1) == labels).mean())
+            print(f"{regime} seed{seed}: exit 9 CIFAR-10.1 acc {accuracy:.4f}", flush=True)
 
 
 if __name__ == "__main__":

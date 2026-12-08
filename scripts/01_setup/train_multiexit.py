@@ -56,17 +56,19 @@ def main():
     val_loader = DataLoader(val_set, batch_size=500, shuffle=False, **loader_args)
 
     def make_model():
+        # Factory passed to train_regime so phase 1 and phase 2 build clean CPU instances with identical layout
         return MultiExitResNet20(NUM_CLASSES[args.dataset])
 
+    # Save run metadata (including git commit and device) before training; disjoint/mixed also log the shared backbone
     info = dict(vars(args), git_commit=git_commit(), torch=torch.__version__, cuda=torch.version.cuda,
                 gpu=torch.cuda.get_device_name() if args.device == "cuda" else args.device)
     dirs = [(run_dir, args.regime)]
     if args.regime in ("disjoint", "mixed"):
         dirs.append((backbone_dir, "backbone"))
-    for d, regime in dirs:
-        if not os.path.exists(os.path.join(d, "model.pt")):
-            os.makedirs(d, exist_ok=True)
-            with open(os.path.join(d, "args.json"), "w") as f:
+    for target_dir, regime in dirs:
+        if not os.path.exists(os.path.join(target_dir, "model.pt")):
+            os.makedirs(target_dir, exist_ok=True)
+            with open(os.path.join(target_dir, "args.json"), "w") as f:
                 json.dump(dict(info, regime=regime), f, indent=2)
 
     if args.regime == "backbone":

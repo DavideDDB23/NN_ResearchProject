@@ -30,36 +30,37 @@ SD_TAU = 3.0
 
 # ---------------- losses ----------------
 
-def joint_loss(logits, y, exits=None):
+def joint_loss(logits, labels, exits=None):
     # mean of the cross entropies of the chosen exits (all of them by default); logits (B, L, C)
     if exits is None:
         exits = range(logits.shape[1])
-    return torch.stack([F.cross_entropy(logits[:, l], y) for l in exits]).mean()
+    return torch.stack([F.cross_entropy(logits[:, exit_index], labels) for exit_index in exits]).mean()
 
 
-def self_distillation_loss(logits, y, alpha=SD_ALPHA, tau=SD_TAU):
+def self_distillation_loss(logits, labels, alpha=SD_ALPHA, tau=SD_TAU):
     # exits 1..8: (1 - alpha) * CE + alpha * tau^2 * KL(teacher || exit), the teacher is exit 9 and is detached;
     # exit 9: CE only. Mean over the 9 exits, like joint_loss.
     teacher = F.softmax(logits[:, -1].detach() / tau, dim=1)
     losses = []
-    for l in range(logits.shape[1] - 1):
-        ce = F.cross_entropy(logits[:, l], y)
-        kl = F.kl_div(F.log_softmax(logits[:, l] / tau, dim=1), teacher, reduction="batchmean")
-        losses.append((1 - alpha) * ce + alpha * tau ** 2 * kl)
-    losses.append(F.cross_entropy(logits[:, -1], y))
+    for exit_index in range(logits.shape[1] - 1):
+        cross_entropy = F.cross_entropy(logits[:, exit_index], labels)
+        distillation = F.kl_div(F.log_softmax(logits[:, exit_index] / tau, dim=1), teacher, reduction="batchmean")
+        losses.append((1 - alpha) * cross_entropy + alpha * tau ** 2 * distillation)
+    losses.append(F.cross_entropy(logits[:, -1], labels))
     return torch.stack(losses).mean()
 
 
-def phase_loss(phase, logits, y):
+def phase_loss(phase, logits, labels):
+    # Dispatch the loss for each training phase (backbone = exit 9 only, heads = exits 1..8, all/all_sd = all 9)
     n_exits = logits.shape[1]
     if phase == "backbone":
-        return F.cross_entropy(logits[:, -1], y)
+        return F.cross_entropy(logits[:, -1], labels)
     if phase == "all":
-        return joint_loss(logits, y)
+        return joint_loss(logits, labels)
     if phase == "all_sd":
-        return self_distillation_loss(logits, y)
+        return self_distillation_loss(logits, labels)
     if phase == "heads":
-        return joint_loss(logits, y, exits=range(n_exits - 1))
+        return joint_loss(logits, labels, exits=range(n_exits - 1))
     raise ValueError(phase)
 
 
@@ -75,15 +76,16 @@ def phase_parameters(model, phase):
 # ---------------- training loop ----------------
 
 def accuracy_per_exit(model, loader, device):
+    # Top-1 validation accuracy of every exit 1..9 over `loader`
     model.eval()
     correct, total = None, 0
     with torch.no_grad():
-        for x, y in loader:
-            x, y = x.to(device), y.to(device)
-            logits, _ = model(x)
-            hits = (logits.argmax(dim=2) == y[:, None]).sum(dim=0)
+        for images, labels in loader:
+            images, labels = images.to(device), labels.to(device)
+            logits, _ = model(images)
+            hits = (logits.argmax(dim=2) == labels[:, None]).sum(dim=0)
             correct = hits if correct is None else correct + hits
-            total += len(y)
+            total += len(labels)
     return (correct.float() / total).tolist()
 
 
@@ -91,19 +93,16 @@ def train_phase(model, phase, train_loader, val_loader, epochs, device, log_path
     # trains `model` for `epochs` epochs; after each epoch evaluates every exit on the val set and logs it
     assert phase in PHASES, phase
     if seed is not None:
-        # each phase gets its own random stream, otherwise phase 2 of mixed would replay exactly the batches of
-        # phase 1. The order of the batches always depends only on (seed, phase). The augmentations too, except
-        # when one process trains two phases with persistent DataLoader workers (disjoint or mixed started by hand
-        # without a backbone): the workers of phase 1 then keep their random state. run_trainings.py avoids this by
-        # training the backbone as a job of its own.
+        # Give each phase its own random stream so phase 2 of mixed does not replay the exact batches of phase 1;
+        # run_trainings.py trains the backbone in its own process so DataLoader workers start cleanly.
         phase_seed = 1000 * seed + PHASES.index(phase)
         torch.manual_seed(phase_seed)
         if getattr(train_loader, "generator", None) is not None:
             train_loader.generator.manual_seed(phase_seed)
     if phase == "heads":
         model.freeze_backbone()  # no gradient for the backbone, and its BatchNorm stays in eval mode
-    params = [p for p in phase_parameters(model, phase) if p.requires_grad]
-    optimizer = torch.optim.SGD(params, lr=LR, momentum=MOMENTUM, weight_decay=WEIGHT_DECAY)
+    parameters = [parameter for parameter in phase_parameters(model, phase) if parameter.requires_grad]
+    optimizer = torch.optim.SGD(parameters, lr=LR, momentum=MOMENTUM, weight_decay=WEIGHT_DECAY)
     # lr divided by 10 at 50% and 75% of the phase (at least after the first epoch, for very short test runs)
     milestones = [max(1, epochs // 2), max(1, (3 * epochs) // 4)]
     scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=milestones, gamma=0.1)
@@ -111,29 +110,31 @@ def train_phase(model, phase, train_loader, val_loader, epochs, device, log_path
     for epoch in range(1, epochs + 1):
         start = time.time()
         model.train()
-        total_loss, n = 0.0, 0
-        for x, y in train_loader:
-            x, y = x.to(device), y.to(device)
-            logits, _ = model(x)
-            loss = phase_loss(phase, logits, y)
+        total_loss, n_seen = 0.0, 0
+        for images, labels in train_loader:
+            images, labels = images.to(device), labels.to(device)
+            logits, _ = model(images)
+            loss = phase_loss(phase, logits, labels)
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
-            total_loss += loss.item() * len(y)
-            n += len(y)
-        lr = optimizer.param_groups[0]["lr"]
+            total_loss += loss.item() * len(labels)
+            n_seen += len(labels)
+        learning_rate = optimizer.param_groups[0]["lr"]
         scheduler.step()
         train_time = time.time() - start
 
-        val_acc = accuracy_per_exit(model, val_loader, device)
-        row = {"phase": phase, "epoch": epoch, "lr": lr, "train_loss": total_loss / n,
+        val_accuracy = accuracy_per_exit(model, val_loader, device)
+        row = {"phase": phase, "epoch": epoch, "lr": learning_rate, "train_loss": total_loss / n_seen,
                "train_time": round(train_time, 2), "epoch_time": round(time.time() - start, 2)}
-        row.update({f"val_acc_{l + 1}": round(a, 4) for l, a in enumerate(val_acc)})
+        row.update({f"val_acc_{exit_index + 1}": round(accuracy, 4)
+                    for exit_index, accuracy in enumerate(val_accuracy)})
         rows.append(row)
         if log_path is not None:
             write_log(rows, log_path)
         print(f"{phase} epoch {epoch}/{epochs} loss {row['train_loss']:.3f} "
-              f"val acc exit 1 {val_acc[0]:.3f} exit 9 {val_acc[-1]:.3f} ({row['epoch_time']:.0f}s)", flush=True)
+              f"val acc exit 1 {val_accuracy[0]:.3f} exit 9 {val_accuracy[-1]:.3f} ({row['epoch_time']:.0f}s)",
+              flush=True)
     return rows
 
 
@@ -146,9 +147,9 @@ def write_log(rows, path):
 
 def save_model(model, path):
     # write to a temporary file first, so an interrupted run never leaves a half written model.pt
-    tmp = path + ".tmp"
-    torch.save(model.state_dict(), tmp)
-    os.replace(tmp, path)
+    temporary_path = path + ".tmp"
+    torch.save(model.state_dict(), temporary_path)
+    os.replace(temporary_path, path)
 
 
 def load_model(model, path):
@@ -170,8 +171,9 @@ def train_backbone(make_model, train_loader, val_loader, epochs, device, backbon
 
 
 def train_regime(make_model, regime, train_loader, val_loader, epochs, device, run_dir, backbone_dir, seed=None):
-    # trains one regime and saves run_dir/model.pt; a model.pt already present means the work is done.
-    # make_model() must return a freshly initialized network on the cpu (seeded by the caller).
+    # Trains one regime with equal total budget (2 * epochs): joint/joint_sd run one 2*epochs phase, while
+    # disjoint (backbone + frozen-backbone heads) and mixed (backbone + full network) run two epochs-long phases.
+    # Skips if run_dir/model.pt already exists; make_model() must return a freshly initialized CPU network.
     assert regime in REGIMES, regime
     model_path = os.path.join(run_dir, "model.pt")
     if os.path.exists(model_path):

@@ -1,6 +1,6 @@
 # Colab script for the ImageNet check: frozen ResNet-50 (IMAGENET1K_V1) with 8 linear heads trained on ImageNet train
-# (or on half of ImageNet val without --train), evaluated on clean val, ImageNet-V2, ImageNet-R, and 4 ImageNet-C
-# corruptions at severity 3. Unzip the resulting archive into outputs/reality_check/imagenet/.
+# (with --train) or on half of ImageNet val (without --train), evaluated on clean val and 4 ImageNet-C corruptions at
+# severity 3. Unzip the resulting imagenet_results.zip archive into outputs/reality_check/imagenet/.
 #
 # Local smoke test without ImageNet data:
 #   python scripts/05_reality_check/imagenet_colab.py --fake 32 --out /tmp/test_imagenet --device cpu
@@ -16,14 +16,15 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
-
-if not hasattr(np, "float_"):
-    np.float_ = np.float64
 from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import datasets, transforms
 
+# Compatibility shim for imagecorruptions on NumPy 2.x
+if not hasattr(np, "float_"):
+    np.float_ = np.float64
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from imagenet_exits import EXIT_BLOCKS, N_CLASSES, ResNet50Exits, mac_fractions  # noqa: E402
+from imagenet_exits import EXIT_BLOCKS, N_CLASSES, ResNet50Exits, mac_fractions
 
 CORRUPTIONS = ["gaussian_noise", "defocus_blur", "fog", "jpeg_compression"]
 SEVERITY, EPS = 3, 0.05
@@ -37,45 +38,55 @@ NORMALIZE = transforms.Compose([transforms.ToTensor(), transforms.Normalize(MEAN
 
 
 class ValImages(Dataset):
+    # Recursively loads ImageNet images and maps each WordNet ID (nXXXXXXXX) from folder or filename to 0..999
     def __init__(self, root, wnid_to_idx=None, max_images=None):
         files = []
         for dirpath, _, names in os.walk(root):
-            files += [os.path.join(dirpath, n) for n in names if n.lower().endswith((".jpeg", ".jpg", ".png"))]
+            for name in names:
+                if name.lower().endswith((".jpeg", ".jpg", ".png")):
+                    files.append(os.path.join(dirpath, name))
         files.sort()
 
-        def wnid(path):
-            m = WNID.search(os.path.basename(os.path.dirname(path))) or WNID.search(os.path.basename(path))
-            return m.group(0) if m else None
+        def extract_wnid(path):
+            match = WNID.search(os.path.basename(os.path.dirname(path))) or WNID.search(os.path.basename(path))
+            return match.group(0) if match else None
 
-        ids = [wnid(f) for f in files]
-        keep = [i for i, w in enumerate(ids) if w is not None and (wnid_to_idx is None or w in wnid_to_idx)]
+        ids = [extract_wnid(path) for path in files]
+        keep = [
+            index for index, wnid in enumerate(ids)
+            if wnid is not None and (wnid_to_idx is None or wnid in wnid_to_idx)
+        ]
         if max_images is not None and len(keep) > max_images:
             keep = sorted(np.random.default_rng(0).choice(keep, max_images, replace=False).tolist())
-        self.files = [files[i] for i in keep]
-        ids = [ids[i] for i in keep]
+        self.files = [files[index] for index in keep]
+        ids = [ids[index] for index in keep]
         self.wnids = sorted(set(ids))
-        self.wnid_to_idx = wnid_to_idx or {w: i for i, w in enumerate(self.wnids)}
-        self.labels = [self.wnid_to_idx[w] for w in ids]
+        self.wnid_to_idx = wnid_to_idx or {wnid: index for index, wnid in enumerate(self.wnids)}
+        self.labels = [self.wnid_to_idx[wnid] for wnid in ids]
 
     def __len__(self):
         return len(self.files)
 
-    def __getitem__(self, i):
-        return Image.open(self.files[i]), self.labels[i]
+    def __getitem__(self, index):
+        with Image.open(self.files[index]) as image:
+            return image.convert("RGB"), self.labels[index]
 
 
 class Domain(Dataset):
+    # Applies standard ImageNet 256->224 crop, optional deterministic ImageNet-C corruption, and normalization
     def __init__(self, source, corruption=None, fake=False):
-        self.source, self.corruption, self.fake = source, corruption, fake
+        self.source = source
+        self.corruption = corruption
+        self.fake = fake
 
     def __len__(self):
         return len(self.source)
 
-    def __getitem__(self, i):
-        image, label = self.source[i]
+    def __getitem__(self, index):
+        image, label = self.source[index]
         image = CROP(image.convert("RGB"))
         if self.corruption is not None:
-            np.random.seed(i)
+            np.random.seed(index)
             array = np.asarray(image)
             try:
                 from imagecorruptions import corrupt
@@ -88,23 +99,15 @@ class Domain(Dataset):
         return NORMALIZE(image), label
 
 
-class Remap(Dataset):
-    def __init__(self, folder, table):
-        self.folder, self.table = folder, table
-
-    def __len__(self):
-        return len(self.folder)
-
-    def __getitem__(self, i):
-        image, label = self.folder[i]
-        return image, self.table[label]
+def make_fake_dataset(n_images, seed):
+    return datasets.FakeData(n_images, (3, 256, 320), N_CLASSES, random_offset=seed)
 
 
 def sources(args):
+    # Load ImageNet val (50,000 images, 1,000 classes) and optional ImageNet train subset (for --train runs)
     if args.fake:
-        fake = lambda n, seed: datasets.FakeData(n, (3, 256, 320), N_CLASSES, random_offset=seed)  # noqa: E731
-        train = fake(4 * args.fake, 3) if args.train else None
-        return fake(2 * args.fake, 0), train, fake(args.fake, 1), fake(args.fake, 2), np.arange(200)
+        train = make_fake_dataset(4 * args.fake, 3) if args.train else None
+        return make_fake_dataset(2 * args.fake, 0), train
     val = ValImages(args.val)
     if len(val.wnids) != N_CLASSES or len(val) != 50000:
         raise SystemExit(f"ImageNet val: found {len(val)} images of {len(val.wnids)} classes, expected 50000 of 1000")
@@ -115,24 +118,17 @@ def sources(args):
         print(f"ImageNet train: {len(train)} images of {n_classes} classes", flush=True)
         if n_classes < MIN_CLASSES:
             raise SystemExit(f"STOP: train block covers only {n_classes} of 1000 classes.")
-    v2 = r = r_classes = None
-    if args.v2 and os.path.isdir(args.v2):
-        folder = datasets.ImageFolder(args.v2)
-        v2 = Remap(folder, [int(c) for c in folder.classes])
-    if args.r and os.path.isdir(args.r):
-        folder = datasets.ImageFolder(args.r)
-        table = [val.wnid_to_idx[w] for w in folder.classes]
-        r, r_classes = Remap(folder, table), np.array(sorted(table))
-    return val, train, v2, r, r_classes
+    return val, train
 
 
-def halves(n, fake):
-    perm = np.random.default_rng(0).permutation(n)
-    k = n // 2 if fake else N_TRAIN_HALF
-    return perm[:k], perm[k:]
+def halves(n_images, fake):
+    # Fixed 50/50 split of ImageNet val: first half trains heads (if no --train), second half is always held out
+    order = np.random.default_rng(0).permutation(n_images)
+    split_point = n_images // 2 if fake else N_TRAIN_HALF
+    return order[:split_point], order[split_point:]
 
 
-def loader(dataset, args):
+def make_loader(dataset, args):
     return DataLoader(dataset, batch_size=args.batch, shuffle=False, num_workers=args.workers,
                       pin_memory=args.device == "cuda")
 
@@ -142,194 +138,229 @@ def autocast(args):
 
 
 @torch.no_grad()
-def extract(model, data, args):
-    dim = sum(h.in_features for h in model.heads)
-    feats, labels, i = np.empty((len(data), dim), np.float16), np.empty(len(data), np.int64), 0
-    for x, y in loader(data, args):
+def extract(model, dataset, args):
+    # Extract and concatenate the 8 frozen backbone features once in float16 so head training runs in seconds
+    total_dim = sum(head.in_features for head in model.heads)
+    features = np.empty((len(dataset), total_dim), np.float16)
+    labels = np.empty(len(dataset), np.int64)
+    offset = 0
+    for batch_images, batch_labels in make_loader(dataset, args):
         with autocast(args):
-            f, _ = model.features(x.to(args.device, non_blocking=True))
-        feats[i:i + len(y)] = torch.cat(f, dim=1).half().cpu().numpy()
-        labels[i:i + len(y)] = y.numpy()
-        i += len(y)
-    return feats, labels
+            head_features, _ = model.features(batch_images.to(args.device, non_blocking=True))
+        batch_size = len(batch_labels)
+        features[offset:offset + batch_size] = torch.cat(head_features, dim=1).half().cpu().numpy()
+        labels[offset:offset + batch_size] = batch_labels.numpy()
+        offset += batch_size
+    return features, labels
 
 
-def train_heads(model, feats, labels, args):
-    dims = [h.in_features for h in model.heads]
+def train_heads(model, features, labels, args):
+    # Train each of the 8 linear heads independently with Adam, keeping the epoch with best held-out accuracy
+    dims = [head.in_features for head in model.heads]
     ends = np.cumsum(dims)
-    n_held = (N_HELD_OUT_TRAIN if args.train else N_HELD_OUT) if not args.fake else len(labels) // 5
-    perm = torch.as_tensor(np.random.default_rng(0).permutation(len(labels)))
+    if args.fake:
+        n_held_out = max(1, min(len(labels) - 1, len(labels) // 5))
+    else:
+        n_held_out = N_HELD_OUT_TRAIN if args.train else N_HELD_OUT
+    order = torch.as_tensor(np.random.default_rng(0).permutation(len(labels)))
     store = args.device if args.device == "cuda" else "cpu"
-    x = torch.as_tensor(feats).to(store)
-    y = torch.as_tensor(labels, dtype=torch.long).to(store)
-    xt, yt, xv, yv = x[perm[n_held:]], y[perm[n_held:]], x[perm[:n_held]], y[perm[:n_held]]
-    del x
+    all_features = torch.as_tensor(features).to(store)
+    all_labels = torch.as_tensor(labels, dtype=torch.long).to(store)
+    train_x = all_features[order[n_held_out:]]
+    train_y = all_labels[order[n_held_out:]]
+    val_x = all_features[order[:n_held_out]]
+    val_y = all_labels[order[:n_held_out]]
+    del all_features
     log = []
-    for k, head in enumerate(model.heads):
-        a, b = ends[k] - dims[k], ends[k]
+    for head_index, head in enumerate(model.heads):
+        col_start = ends[head_index] - dims[head_index]
+        col_end = ends[head_index]
         head = head.to(args.device)
-        opt = torch.optim.Adam(head.parameters(), lr=1e-3, weight_decay=1e-4)
-        best, best_state, best_epoch = -1.0, None, 0
-        g = torch.Generator().manual_seed(k)
+        optimizer = torch.optim.Adam(head.parameters(), lr=1e-3, weight_decay=1e-4)
+        best_acc = -1.0
+        best_state = None
+        best_epoch = 0
+        generator = torch.Generator().manual_seed(head_index)
         for epoch in range(1, args.epochs + 1):
-            order = torch.randperm(len(yt), generator=g).to(store)
-            for i in range(0, len(order), 512):
-                idx = order[i:i + 512]
-                loss = F.cross_entropy(head(xt[idx, a:b].to(args.device).float()), yt[idx].to(args.device))
-                opt.zero_grad()
+            batch_order = torch.randperm(len(train_y), generator=generator).to(store)
+            for start in range(0, len(batch_order), 512):
+                batch_indices = batch_order[start:start + 512]
+                batch_inputs = train_x[batch_indices, col_start:col_end].to(args.device).float()
+                batch_targets = train_y[batch_indices].to(args.device)
+                loss = F.cross_entropy(head(batch_inputs), batch_targets)
+                optimizer.zero_grad()
                 loss.backward()
-                opt.step()
+                optimizer.step()
             with torch.no_grad():
-                acc = (head(xv[:, a:b].to(args.device).float()).argmax(1) == yv.to(args.device)).float().mean().item()
-            if acc > best:
-                best, best_epoch = acc, epoch
-                best_state = {n: p.detach().cpu().clone() for n, p in head.state_dict().items()}
+                val_inputs = val_x[:, col_start:col_end].to(args.device).float()
+                val_acc = (head(val_inputs).argmax(1) == val_y.to(args.device)).float().mean().item()
+            if val_acc > best_acc:
+                best_acc = val_acc
+                best_epoch = epoch
+                best_state = {name: parameter.detach().cpu().clone() for name, parameter in head.state_dict().items()}
         head.load_state_dict(best_state)
-        log.append({"exit": k + 1, "block": EXIT_BLOCKS[k], "held_out_accuracy": round(best, 4), "epochs": best_epoch})
-        print(f"head {k + 1} (block {EXIT_BLOCKS[k]}): held-out acc {best:.4f} at epoch {best_epoch}", flush=True)
+        log.append({
+            "exit": head_index + 1,
+            "block": EXIT_BLOCKS[head_index],
+            "held_out_accuracy": round(best_acc, 4),
+            "epochs": best_epoch,
+        })
+        print(f"head {head_index + 1} (block {EXIT_BLOCKS[head_index]}): "
+              f"held-out acc {best_acc:.4f} at epoch {best_epoch}", flush=True)
     return log
 
 
 @torch.no_grad()
-def logits_of(model, data, args):
-    out, labels = [], []
-    for x, y in loader(data, args):
+def logits_of(model, dataset, args):
+    # Forward pass collecting (N, 9, 1000) float16 logits and ground-truth labels
+    batches = []
+    labels = []
+    for batch_images, batch_labels in make_loader(dataset, args):
         with autocast(args):
-            out.append(model(x.to(args.device, non_blocking=True)).half().cpu())
-        labels.append(y)
-    return torch.cat(out), torch.cat(labels).numpy()
+            batches.append(model(batch_images.to(args.device, non_blocking=True)).half().cpu())
+        labels.append(batch_labels)
+    return torch.cat(batches), torch.cat(labels).numpy()
 
 
 def tables(logits, scale=None, bias=None):
-    z = logits.float()
+    # Max-softmax scores of heads 1..8 and argmax predictions of all 9 exits (optionally after vector scaling)
+    values = logits.float()
     if scale is not None:
-        z = torch.cat([z[:, :8] * scale[None] + bias[None], z[:, 8:]], dim=1)
-    p = F.softmax(z, dim=2)
-    return p[:, :8].max(dim=2).values, z.argmax(dim=2)
+        values = torch.cat([values[:, :8] * scale[None] + bias[None], values[:, 8:]], dim=1)
+    probabilities = F.softmax(values, dim=2)
+    return probabilities[:, :8].max(dim=2).values, values.argmax(dim=2)
 
 
-def oracle_savings(scores, preds, fr):
+def oracle_savings(scores, predictions, fractions):
+    # Best MAC savings over LAMBDAS subject to empirical consistency risk <= EPS
     best = -float("inf")
-    for lam in LAMBDAS:
-        above = scores > float(lam)
-        e = torch.where(above.any(dim=1), above.float().argmax(dim=1),
-                        torch.full_like(above[:, 0], 8, dtype=torch.long))
-        if (preds.gather(1, e[:, None])[:, 0] != preds[:, 8]).float().mean().item() <= EPS:
-            best = max(best, 1.0 - fr[e].mean().item())
+    for threshold in LAMBDAS:
+        above = scores > float(threshold)
+        exits = torch.where(
+            above.any(dim=1),
+            above.float().argmax(dim=1),
+            torch.full_like(above[:, 0], 8, dtype=torch.long),
+        )
+        if (predictions.gather(1, exits[:, None])[:, 0] != predictions[:, 8]).float().mean().item() <= EPS:
+            best = max(best, 1.0 - fractions[exits].mean().item())
     return best
 
 
-def fit_diag(logits, max_iter=100):
+def fit_vector_scaling_gpu(logits, max_iter=100):
+    # Fit per-class scale and bias for heads 1..8 by KL distillation towards exit 9 on GPU
     teacher = F.softmax(logits[:, 8].float(), dim=1)
-    c = logits.shape[2]
-    scales, biases = torch.ones(8, c, device=logits.device), torch.zeros(8, c, device=logits.device)
-    for l in range(8):
-        z = logits[:, l].float()
-        d = torch.ones(c, device=logits.device, requires_grad=True)
-        a = torch.zeros(c, device=logits.device, requires_grad=True)
-        opt = torch.optim.LBFGS([d, a], max_iter=max_iter, line_search_fn="strong_wolfe")
+    n_classes = logits.shape[2]
+    scales = torch.ones(8, n_classes, device=logits.device)
+    biases = torch.zeros(8, n_classes, device=logits.device)
+    for head_index in range(8):
+        head_logits = logits[:, head_index].float()
+        scale = torch.ones(n_classes, device=logits.device, requires_grad=True)
+        bias = torch.zeros(n_classes, device=logits.device, requires_grad=True)
+        optimizer = torch.optim.LBFGS([scale, bias], max_iter=max_iter, line_search_fn="strong_wolfe")
 
         def closure():
-            opt.zero_grad()
-            loss = F.kl_div(F.log_softmax(z * d + a, dim=1), teacher, reduction="batchmean")
+            optimizer.zero_grad()
+            loss = F.kl_div(F.log_softmax(head_logits * scale + bias, dim=1), teacher, reduction="batchmean")
             loss.backward()
             return loss
 
-        opt.step(closure)
-        scales[l], biases[l] = d.detach(), a.detach()
+        optimizer.step(closure)
+        scales[head_index] = scale.detach()
+        biases[head_index] = bias.detach()
     return scales, biases
 
 
-def maps_test(logits, fr, device):
-    perm = np.random.default_rng(1).permutation(len(logits))
-    halves_ = [torch.as_tensor(perm[:len(perm) // 2]), torch.as_tensor(perm[len(perm) // 2:])]
-    out = {"plain": [], "maps_half": [], "maps_3000": []}
-    for fit_idx, ev_idx in [(halves_[0], halves_[1]), (halves_[1], halves_[0])]:
-        ev = logits[ev_idx].to(device)
-        s, p = tables(ev)
-        out["plain"].append(oracle_savings(s, p, fr))
-        for key, rows in [("maps_half", fit_idx), ("maps_3000", fit_idx[:3000])]:
-            scale, bias = fit_diag(logits[rows].to(device))
-            s, p = tables(ev, scale, bias)
-            out[key].append(oracle_savings(s, p, fr))
-    return {k: round(float(np.mean(v)), 4) for k, v in out.items()}
+def maps_test(logits, fractions, device):
+    # 2-fold check of per-class vector-scaling maps on a shifted domain (fitted on half or 3,000 images)
+    order = np.random.default_rng(1).permutation(len(logits))
+    folds = [torch.as_tensor(order[:len(order) // 2]), torch.as_tensor(order[len(order) // 2:])]
+    results = {"plain": [], "maps_half": [], "maps_3000": []}
+    for fit_indices, eval_indices in [(folds[0], folds[1]), (folds[1], folds[0])]:
+        eval_logits = logits[eval_indices].to(device)
+        scores, predictions = tables(eval_logits)
+        results["plain"].append(oracle_savings(scores, predictions, fractions))
+        for key, rows in [("maps_half", fit_indices), ("maps_3000", fit_indices[:3000])]:
+            scale, bias = fit_vector_scaling_gpu(logits[rows].to(device))
+            scores, predictions = tables(eval_logits, scale, bias)
+            results[key].append(oracle_savings(scores, predictions, fractions))
+    return {key: round(float(np.mean(values)), 4) for key, values in results.items()}
 
 
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--val", default="/content/val")
-    p.add_argument("--train", default=None)
-    p.add_argument("--max-train", type=int, default=200000)
-    p.add_argument("--v2", default="/content/imagenetv2-matched-frequency-format-val")
-    p.add_argument("--r", default="/content/imagenet-r")
-    p.add_argument("--out", required=True)
-    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    p.add_argument("--batch", type=int, default=256)
-    p.add_argument("--workers", type=int, default=os.cpu_count() or 2)
-    p.add_argument("--epochs", type=int, default=15)
-    p.add_argument("--fake", type=int, default=0)
-    args = p.parse_args()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--val", default="/content/val")
+    parser.add_argument("--train", default=None)
+    parser.add_argument("--max-train", type=int, default=200000)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--batch", type=int, default=256)
+    parser.add_argument("--workers", type=int, default=os.cpu_count() or 2)
+    parser.add_argument("--epochs", type=int, default=15)
+    parser.add_argument("--fake", type=int, default=0)
+    args = parser.parse_args()
     if args.fake:
+        if args.fake < 2:
+            raise SystemExit("--fake must be at least 2 so train/val and 2-fold splits are non-empty")
         args.workers, args.batch, args.epochs = 0, 16, 2
     os.makedirs(os.path.join(args.out, "tables"), exist_ok=True)
-    start = time.time()
+    start_time = time.time()
     torch.manual_seed(0)
     model = ResNet50Exits(pretrained=not args.fake).eval()
-    fr_list, _ = mac_fractions(model)
-    fr = torch.tensor(fr_list, device=args.device)
+    fraction_list, _ = mac_fractions(model)
+    fractions = torch.tensor(fraction_list, device=args.device)
     model.to(args.device)
-    val, train, v2, r, r_classes = sources(args)
-    train_idx, eval_idx = halves(len(val), args.fake)
-    np.save(os.path.join(args.out, "split_eval_indices.npy"), eval_idx)
-    if r_classes is not None:
-        np.save(os.path.join(args.out, "r_classes.npy"), r_classes)
+    val, train = sources(args)
+    train_indices, eval_indices = halves(len(val), args.fake)
+    np.save(os.path.join(args.out, "split_eval_indices.npy"), eval_indices)
 
+    # Train the 8 linear heads once on ImageNet train (if --train) or on the first half of ImageNet val
     heads_path = os.path.join(args.out, "heads.pt")
     if not os.path.exists(heads_path):
-        heads_data = Domain(train) if train is not None else Domain(Subset(val, train_idx))
-        feats, labels = extract(model, heads_data, args)
-        log = train_heads(model, feats, labels, args)
-        torch.save({n: v.cpu() for n, v in model.heads.state_dict().items()}, heads_path)
+        heads_data = Domain(train) if train is not None else Domain(Subset(val, train_indices))
+        features, labels = extract(model, heads_data, args)
+        log = train_heads(model, features, labels, args)
+        torch.save({name: value.cpu() for name, value in model.heads.state_dict().items()}, heads_path)
         with open(os.path.join(args.out, "heads_log.json"), "w") as f:
             json.dump(log, f, indent=1)
-        del feats
+        del features
     model.heads.load_state_dict(torch.load(heads_path, map_location="cpu", weights_only=True))
     model.to(args.device).eval()
 
-    domains = {"clean": Domain(Subset(val, eval_idx))}
-    if v2 is not None:
-        domains["v2"] = Domain(v2)
-    if r is not None:
-        domains["r"] = Domain(r)
-    for c in CORRUPTIONS:
-        domains[f"{c}_{SEVERITY}"] = Domain(Subset(val, eval_idx), corruption=c, fake=bool(args.fake))
-    for name, data in domains.items():
-        path = os.path.join(args.out, "tables", f"{name}.npz")
-        if os.path.exists(path):
+    # Evaluate on the held-out half of ImageNet val (clean + 4 ImageNet-C corruptions at severity 3)
+    domains = {"clean": Domain(Subset(val, eval_indices))}
+    for corruption in CORRUPTIONS:
+        domains[f"{corruption}_{SEVERITY}"] = Domain(
+            Subset(val, eval_indices), corruption=corruption, fake=bool(args.fake)
+        )
+    for name, dataset in domains.items():
+        table_path = os.path.join(args.out, "tables", f"{name}.npz")
+        if os.path.exists(table_path):
             continue
-        t = time.time()
-        logits, labels = logits_of(model, data, args)
-        scores, preds = tables(logits.to(args.device))
-        acc_logits = logits.float()
-        if name == "r":
-            mask = torch.full((N_CLASSES,), float("-inf"))
-            mask[torch.as_tensor(r_classes)] = 0
-            acc_logits = acc_logits + mask
-        acc = (acc_logits.argmax(-1).numpy() == labels[:, None]).mean(axis=0)
-        summary = {"n": int(len(labels)), "seconds": round(time.time() - t, 1),
-                   "accuracy_per_exit": [round(float(a), 4) for a in acc],
-                   "oracle_savings": round(oracle_savings(scores, preds, fr), 4)}
+        domain_start = time.time()
+        logits, labels = logits_of(model, dataset, args)
+        scores, predictions = tables(logits.to(args.device))
+        accuracies = (logits.float().argmax(-1).numpy() == labels[:, None]).mean(axis=0)
+        summary = {
+            "n": int(len(labels)),
+            "seconds": round(time.time() - domain_start, 1),
+            "accuracy_per_exit": [round(float(accuracy), 4) for accuracy in accuracies],
+            "oracle_savings": round(oracle_savings(scores, predictions, fractions), 4),
+        }
         if name != "clean":
-            summary["maps"] = maps_test(logits, fr, args.device)
-        np.savez_compressed(path, scores=scores.cpu().numpy().astype(np.float16),
-                            preds=preds.cpu().numpy().astype(np.int16), labels=labels.astype(np.int16))
+            summary["maps"] = maps_test(logits, fractions, args.device)
+        np.savez_compressed(
+            table_path,
+            scores=scores.cpu().numpy().astype(np.float16),
+            preds=predictions.cpu().numpy().astype(np.int16),
+            labels=labels.astype(np.int16),
+        )
         with open(os.path.join(args.out, f"summary_{name}.json"), "w") as f:
             json.dump(summary, f, indent=1)
         print(f"{name}: {summary}", flush=True)
-        del logits, acc_logits
+        del logits
     with open(os.path.join(args.out, "mac_fractions.json"), "w") as f:
-        json.dump([round(float(v), 4) for v in fr_list], f)
-    print(f"done in {time.time() - start:.0f} s", flush=True)
+        json.dump([round(float(value), 4) for value in fraction_list], f)
+    print(f"done in {time.time() - start_time:.0f} s", flush=True)
 
 
 if __name__ == "__main__":

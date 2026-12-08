@@ -1,16 +1,16 @@
 # Multi exit ResNet20 for CIFAR.
 #
-# Backbone: the CIFAR ResNet20 of He et al. 2016 with option A shortcuts, copied from Pomponi et al. 2022
-# (jaryP/ConfidenceBranchNetwok, models/resnet.py, commit 405d273), who take it from Y. Idelbayev
-# (pytorch_resnet_cifar10). Same layer names (conv1, bn1, layer1..3), so their weights can be loaded.
-# Changes: the forward does not compute costs, and there is no exit on the first convolution.
+# Backbone: the CIFAR ResNet-20 of He et al. 2016 with option A shortcuts, imported verbatim from Yerlan Idelbayev
+# (akamaster/pytorch_resnet_cifar10, resnet.py); Pomponi et al. 2022 (jaryP/ConfidenceBranchNetwok, models/resnet.py,
+# commit 405d273) derive their ResNet-20 backbone from the same code with identical layer names (conv1, bn1, layer1..3),
+# so checkpoints stay compatible.
 #
 # Exits: one after each of the 9 residual blocks.
-#   - exits 1..8: pooled head, the default head of Kubaty et al. 2025
+#   - exits 1..8: pooled head following Kubaty et al. 2025
 #     (kamadforge/early-exit-benchmark, architectures/early_exits/heads.py, "pooled_head" = SDN pooling):
 #     a learnable mix of max and average pooling down to 4x4, flatten, one linear layer.
 #     We add a confidence unit (one linear output and a sigmoid) on the same features, as in Pomponi et al. 2022.
-#   - exit 9: the usual global average pooling and linear layer, so the backbone alone is a standard ResNet20.
+#   - exit 9: the usual global average pooling and linear layer, so the backbone alone is a standard ResNet-20.
 
 import copy
 
@@ -25,14 +25,18 @@ N_EXITS = 9
 FEATURE_DIMS = [16 * 16] * 3 + [32 * 16] * 3 + [64 * 16] * 2
 
 
+# ---- Imported verbatim from Yerlan Idelbayev (akamaster/pytorch_resnet_cifar10, resnet.py);
+# ---- Pomponi et al. 2022 (jaryP/ConfidenceBranchNetwok, models/resnet.py, commit 405d273) derive from the same code.
 def _weights_init(m):
+    classname = m.__class__.__name__
+    #print(classname)
     if isinstance(m, nn.Linear) or isinstance(m, nn.Conv2d):
         init.kaiming_normal_(m.weight)
 
 
 class LambdaLayer(nn.Module):
     def __init__(self, lambd):
-        super().__init__()
+        super(LambdaLayer, self).__init__()
         self.lambd = lambd
 
     def forward(self, x):
@@ -40,8 +44,10 @@ class LambdaLayer(nn.Module):
 
 
 class BasicBlock(nn.Module):
-    def __init__(self, in_planes, planes, stride=1):
-        super().__init__()
+    expansion = 1
+
+    def __init__(self, in_planes, planes, stride=1, option='A'):
+        super(BasicBlock, self).__init__()
         self.conv1 = nn.Conv2d(in_planes, planes, kernel_size=3, stride=stride, padding=1, bias=False)
         self.bn1 = nn.BatchNorm2d(planes)
         self.conv2 = nn.Conv2d(planes, planes, kernel_size=3, stride=1, padding=1, bias=False)
@@ -49,26 +55,38 @@ class BasicBlock(nn.Module):
 
         self.shortcut = nn.Sequential()
         if stride != 1 or in_planes != planes:
-            # option A: subsample and pad the missing channels with zeros (no parameters)
-            self.shortcut = LambdaLayer(
-                lambda x: F.pad(x[:, :, ::2, ::2], (0, 0, 0, 0, planes // 4, planes // 4), "constant", 0))
+            if option == 'A':
+                """
+                For CIFAR10 ResNet paper uses option A.
+                """
+                self.shortcut = LambdaLayer(lambda x:
+                                            F.pad(x[:, :, ::2, ::2], (0, 0, 0, 0, planes//4, planes//4), "constant", 0))
+            elif option == 'B':
+                self.shortcut = nn.Sequential(
+                     nn.Conv2d(in_planes, self.expansion * planes, kernel_size=1, stride=stride, bias=False),
+                     nn.BatchNorm2d(self.expansion * planes)
+                )
 
     def forward(self, x):
         out = F.relu(self.bn1(self.conv1(x)))
         out = self.bn2(self.conv2(out))
-        out = out + self.shortcut(x)
-        return F.relu(out)
+        out += self.shortcut(x)
+        out = F.relu(out)
+        return out
+# ---- End of imported code ----
 
 
 class PooledHead(nn.Module):
-    # SDN pooling: alpha * maxpool + (1 - alpha) * avgpool down to 4x4, with alpha learnable and not constrained,
-    # as in Kubaty et al. Fixed kernels instead of adaptive pooling: same result for 32, 16 and 8 pixels.
+    # SDN pooling (Kubaty et al. 2025): alpha * maxpool + (1 - alpha) * avgpool down to 4x4 with unconstrained alpha.
+    # Uses fixed pool kernels (8, 4, 2 for 32x32, 16x16, 8x8 feature maps), matching adaptive pooling to 4x4.
     def __init__(self, channels, size, num_classes):
         super().__init__()
         self.alpha = nn.Parameter(torch.rand(1))
         self.max_pool = nn.MaxPool2d(size // 4)
         self.avg_pool = nn.AvgPool2d(size // 4)
         self.classifier = nn.Linear(channels * 16, num_classes)
+        # Inherited from Pomponi et al. 2022 and kept so the 24 saved checkpoints load with strict=True;
+        # all evaluations use max_softmax on the classifier logits instead.
         self.confidence = nn.Linear(channels * 16, 1)
 
     def features(self, x):
@@ -76,11 +94,12 @@ class PooledHead(nn.Module):
         return mixed.flatten(1)
 
     def forward(self, x):
-        f = self.features(x)
-        return self.classifier(f), torch.sigmoid(self.confidence(f)).squeeze(1), f
+        features = self.features(x)
+        return self.classifier(features), torch.sigmoid(self.confidence(features)).squeeze(1), features
 
 
 class MultiExitResNet20(nn.Module):
+    # Standard 9-block CIFAR ResNet-20 with a PooledHead after blocks 1..8 and the plain GAP + fc head as exit 9.
     def __init__(self, num_classes):
         super().__init__()
         self.conv1 = nn.Conv2d(3, 16, kernel_size=3, stride=1, padding=1, bias=False)
@@ -91,9 +110,9 @@ class MultiExitResNet20(nn.Module):
         self.fc = nn.Linear(64, num_classes)  # exit 9
         self.apply(_weights_init)
 
-        # heads of exits 1..8: (channels, spatial size) after each block
+        # Heads of exits 1..8: (channels, spatial size) after each of the first 8 residual blocks
         shapes = [(16, 32)] * 3 + [(32, 16)] * 3 + [(64, 8)] * 2
-        self.heads = nn.ModuleList([PooledHead(c, s, num_classes) for c, s in shapes])
+        self.heads = nn.ModuleList([PooledHead(channels, size, num_classes) for channels, size in shapes])
 
         self.backbone_frozen = False
 
@@ -101,68 +120,66 @@ class MultiExitResNet20(nn.Module):
         return list(self.layer1) + list(self.layer2) + list(self.layer3)
 
     def forward(self, x, return_features=False):
-        # logits (B, 9, C) and confidences (B, 9); the confidence of exit 9 is 1 by convention.
-        # With return_features=True also the list of the 8 head features (B, 256 / 512 / 1024).
+        # Returns logits (B, 9, C) and confidences (B, 9) with exit 9 fixed to 1.
+        # With return_features=True also returns the list of 8 pooled-head feature tensors (B, 256/512/1024).
         out = F.relu(self.bn1(self.conv1(x)))
-        logits, confs, feats = [], [], []
-        for l, block in enumerate(self.blocks()):
+        logits, confidences, features = [], [], []
+        for index, block in enumerate(self.blocks()):
             out = block(out)
-            if l < N_EXITS - 1:
-                z, c, f = self.heads[l](out)
-                logits.append(z)
-                confs.append(c)
-                feats.append(f)
+            if index < N_EXITS - 1:
+                head_logits, head_confidence, head_features = self.heads[index](out)
+                logits.append(head_logits)
+                confidences.append(head_confidence)
+                features.append(head_features)
         pooled = F.avg_pool2d(out, out.size(3)).flatten(1)
         logits.append(self.fc(pooled))
-        confs.append(torch.ones_like(confs[0]))
+        confidences.append(torch.ones_like(confidences[0]))
 
-        logits, confs = torch.stack(logits, dim=1), torch.stack(confs, dim=1)
+        logits, confidences = torch.stack(logits, dim=1), torch.stack(confidences, dim=1)
         if return_features:
-            return logits, confs, feats
-        return logits, confs
+            return logits, confidences, features
+        return logits, confidences
 
-    # parameters of the backbone (exit 9 included) and of the heads of exits 1..8
+    # Parameter groups for the backbone (including exit 9) and for intermediate heads 1..8
     def backbone_modules(self):
         return [self.conv1, self.bn1, self.layer1, self.layer2, self.layer3, self.fc]
 
     def backbone_parameters(self):
-        return [p for m in self.backbone_modules() for p in m.parameters()]
+        return [parameter for module in self.backbone_modules() for parameter in module.parameters()]
 
     def head_parameters(self):
         return list(self.heads.parameters())
 
     def freeze_backbone(self):
-        # used in the "heads" phase (disjoint regime): no gradient for the backbone and its BatchNorm statistics stay fixed
+        # Used in the "heads" phase (disjoint regime): stop backbone gradients and keep its BatchNorm in eval mode
         self.backbone_frozen = True
-        for p in self.backbone_parameters():
-            p.requires_grad = False
+        for parameter in self.backbone_parameters():
+            parameter.requires_grad = False
         self.train(self.training)
 
     def train(self, mode=True):
-        # model.train() would put the BatchNorm of a frozen backbone back in training mode: keep it in eval
+        # Keep frozen backbone BatchNorm layers in eval mode even when model.train() is called
         super().train(mode)
         if self.backbone_frozen:
-            for m in self.backbone_modules():
-                m.eval()
+            for module in self.backbone_modules():
+                module.eval()
         return self
 
 
 def exit_macs(model):
-    # multiply-accumulates (MACs) of each block and head for one 32x32 image, counted on CPU with
-    # FlopCounterMode, which counts only convolutions and linear layers (FLOPs = 2 MACs).
-    # Pooling, BatchNorm, ReLU and additions are not counted.
-    # Returns block_macs (9,), head_macs (8,) and fc_macs (exit 9). Works on a copy of the model.
+    # Count per-block and per-head MACs on one 32x32 input via FlopCounterMode (1 MAC = 2 FLOPs, conv + linear only).
+    # Returns (block_macs[9], head_macs[8], fc_macs) without mutating the caller's model.
     model = copy.deepcopy(model).to("cpu").eval()
     counter = FlopCounterMode(display=False)
     with counter, torch.no_grad():
         model(torch.zeros(1, 3, 32, 32))
-    counts = {name: sum(c.values()) // 2 for name, c in counter.get_flop_counts().items()}
+    counts = {name: sum(per_operation.values()) // 2 for name, per_operation in counter.get_flop_counts().items()}
     prefix = type(model).__name__
 
-    block_names = [f"layer{s}.{b}" for s in (1, 2, 3) for b in range(3)]
-    block_macs = [counts[f"{prefix}.{n}"] for n in block_names]
-    block_macs[0] += counts[f"{prefix}.conv1"]  # the first convolution is paid by every input
-    head_macs = [counts[f"{prefix}.heads.{l}"] for l in range(N_EXITS - 1)]
+    block_names = [f"layer{stage}.{block}" for stage in (1, 2, 3) for block in range(3)]
+    block_macs = [counts[f"{prefix}.{name}"] for name in block_names]
+    block_macs[0] += counts[f"{prefix}.conv1"]  # the stem conv1 is paid by every input
+    head_macs = [counts[f"{prefix}.heads.{head}"] for head in range(N_EXITS - 1)]
     fc_macs = counts[f"{prefix}.fc"]
 
     assert sum(block_macs) + sum(head_macs) + fc_macs == counts["Global"]
@@ -170,15 +187,13 @@ def exit_macs(model):
 
 
 def exit_costs(model):
-    # cumulative cost (MACs) of each exit: an input that leaves at exit l has run the blocks 1..l
-    # and evaluated the heads 1..l. If no head fires the input pays all heads and the final layer.
-    # full_cost is the plain network without intermediate heads (backbone and final layer): the reference
-    # of the savings.
+    # Cumulative MACs for leaving at each exit 1..9 (blocks 1..l + heads 1..l; exit 9 also pays fc).
+    # full_cost is the plain ResNet-20 without intermediate heads, used as the baseline for compute savings.
     block_macs, head_macs, fc_macs = exit_macs(model)
     costs = []
-    for l in range(N_EXITS):
-        cost = sum(block_macs[:l + 1]) + sum(head_macs[:min(l + 1, N_EXITS - 1)])
-        if l == N_EXITS - 1:
+    for exit_index in range(N_EXITS):
+        cost = sum(block_macs[:exit_index + 1]) + sum(head_macs[:min(exit_index + 1, N_EXITS - 1)])
+        if exit_index == N_EXITS - 1:
             cost += fc_macs
         costs.append(cost)
     full_cost = sum(block_macs) + fc_macs
@@ -199,18 +214,18 @@ def predict(model, images, dataset, device, batch_size=1000, return_features=Fal
     from eesavings.data import to_tensor_batch
 
     model.eval()
-    logits, confs, feats = [], [], []
+    logits, confidences, features = [], [], []
     with torch.no_grad():
-        for i in range(0, len(images), batch_size):
-            x = to_tensor_batch(images[i:i + batch_size], dataset).to(device)
+        for start in range(0, len(images), batch_size):
+            batch = to_tensor_batch(images[start:start + batch_size], dataset).to(device)
             if return_features:
-                z, c, f = model(x, return_features=True)
-                feats.append(torch.cat(f, dim=1).cpu())
+                batch_logits, batch_confidences, batch_features = model(batch, return_features=True)
+                features.append(torch.cat(batch_features, dim=1).cpu())
             else:
-                z, c = model(x)
-            logits.append(z.cpu())
-            confs.append(c.cpu())
-    out = [torch.cat(logits).numpy(), torch.cat(confs).numpy()]
+                batch_logits, batch_confidences = model(batch)
+            logits.append(batch_logits.cpu())
+            confidences.append(batch_confidences.cpu())
+    outputs = [torch.cat(logits).numpy(), torch.cat(confidences).numpy()]
     if return_features:
-        out.append(torch.cat(feats).numpy())
-    return tuple(out)
+        outputs.append(torch.cat(features).numpy())
+    return tuple(outputs)

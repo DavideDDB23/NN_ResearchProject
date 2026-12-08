@@ -26,6 +26,7 @@ def main():
     log_dir = os.path.join(args.out_dir, "logs")
     os.makedirs(log_dir, exist_ok=True)
 
+    # Queue backbone first for each (dataset, seed) so disjoint and mixed can reuse the saved phase-1 checkpoint
     pending = []
     for seed in args.seeds:
         pending += [(dataset, seed, "backbone") for dataset in args.datasets]
@@ -35,37 +36,51 @@ def main():
     def backbone_ready(dataset, seed):
         return os.path.exists(os.path.join(args.out_dir, dataset, "backbone", f"seed{seed}", "model.pt"))
 
-    while pending or running:
-        for job in list(pending):
-            dataset, seed, regime = job
-            if regime in ("disjoint", "mixed"):
-                if (dataset, seed, "backbone") in failed:
-                    pending.remove(job)
-                    failed.append(job)
-                    continue
-                if not backbone_ready(dataset, seed):
-                    continue
-            if len(running) >= args.jobs:
-                break
-            pending.remove(job)
-            log = open(os.path.join(log_dir, f"{dataset}_{regime}_seed{seed}.log"), "a")
-            cmd = [sys.executable, TRAIN_SCRIPT, "--dataset", dataset, "--regime", regime, "--seed", str(seed),
-                   "--epochs", str(args.epochs), "--workers", str(args.workers),
-                   "--data-dir", args.data_dir, "--out-dir", args.out_dir]
-            running[job] = (subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT), log)
-            print(time.strftime("%H:%M"), "start", dataset, regime, f"seed{seed}", flush=True)
+    try:
+        while pending or running:
+            for job in list(pending):
+                dataset, seed, regime = job
+                # Wait until the shared phase-1 backbone finishes before launching disjoint or mixed
+                if regime in ("disjoint", "mixed"):
+                    if (dataset, seed, "backbone") in failed:
+                        pending.remove(job)
+                        failed.append(job)
+                        continue
+                    if not backbone_ready(dataset, seed):
+                        continue
+                if len(running) >= args.jobs:
+                    break
+                pending.remove(job)
+                log = open(os.path.join(log_dir, f"{dataset}_{regime}_seed{seed}.log"), "a")
+                command = [sys.executable, TRAIN_SCRIPT, "--dataset", dataset, "--regime", regime, "--seed", str(seed),
+                           "--epochs", str(args.epochs), "--workers", str(args.workers),
+                           "--data-dir", args.data_dir, "--out-dir", args.out_dir]
+                try:
+                    process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+                except Exception:
+                    log.close()
+                    raise
+                running[job] = (process, log)
+                print(time.strftime("%H:%M"), "start", dataset, regime, f"seed{seed}", flush=True)
 
-        for job, (proc, log) in list(running.items()):
-            if proc.poll() is not None:
-                log.close()
-                del running[job]
-                status = "end" if proc.returncode == 0 else f"FAILED (see {log.name})"
-                print(time.strftime("%H:%M"), status, *job, flush=True)
-                if proc.returncode != 0:
-                    failed.append(job)
-        time.sleep(10)
+            for job, (process, log) in list(running.items()):
+                if process.poll() is not None:
+                    log.close()
+                    del running[job]
+                    dataset, seed, regime = job
+                    status = "end" if process.returncode == 0 else f"FAILED (see {log.name})"
+                    print(time.strftime("%H:%M"), status, dataset, regime, f"seed{seed}", flush=True)
+                    if process.returncode != 0:
+                        failed.append(job)
+            if pending or running:
+                time.sleep(10)
+    finally:
+        for _, log in running.values():
+            log.close()
 
     print("failed jobs:", failed if failed else "none")
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

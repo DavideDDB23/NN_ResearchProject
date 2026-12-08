@@ -1,6 +1,6 @@
 # Offline analysis and base-rate disagreement check on the ImageNet Colab tables (outputs/reality_check/imagenet/).
-# Reproduces clean savings, M1/M2 risk & savings, exit-8 held-out train vs val accuracy, and the disagreement-rate
-# ratio P(disagreement | exit 9 wrong) / P(disagreement | exit 9 right) at M2 (defocus_blur 0.83, gaussian_noise 0.77).
+# Evaluates clean ImageNet val and the 4 ImageNet-C severity-3 corruptions: clean savings, M1/M2 risk & savings,
+# exit-8 held-out train vs val accuracy, and P(dis | exit 9 wrong) / P(dis | exit 9 right) at M2 (0.83 / 0.77).
 # Usage: python scripts/05_reality_check/imagenet_analysis.py
 
 import argparse
@@ -12,34 +12,42 @@ import numpy as np
 from eesavings.analysis import LAMBDAS, ucb_index_fast
 
 EPS, DELTA = 0.05, 0.1
+DOMAINS = ["clean", "defocus_blur_3", "fog_3", "gaussian_noise_3", "jpeg_compression_3"]
 
 
-def exits_of(scores, lam):
-    above = scores > lam
+def exits_of(scores, threshold):
+    # First 0-based exit (0..7) with score > threshold, or 8 (exit 9) if none exceeds it
+    above = scores > threshold
     return np.where(above.any(axis=1), above.argmax(axis=1), 8)
 
 
-def consistency_grid(scores, preds):
-    out = np.empty((len(LAMBDAS), len(scores)), dtype=np.float64)
-    for k, lam in enumerate(LAMBDAS):
-        e = exits_of(scores, lam)
-        out[k] = preds[np.arange(len(e)), e] != preds[:, 8]
-    return out
+def consistency_grid(scores, predictions):
+    # Binary consistency loss (exit used != exit 9) over every threshold in LAMBDAS: (K, N)
+    grid = np.empty((len(LAMBDAS), len(scores)), dtype=np.float64)
+    for threshold_index, threshold in enumerate(LAMBDAS):
+        exits = exits_of(scores, threshold)
+        grid[threshold_index] = predictions[np.arange(len(exits)), exits] != predictions[:, 8]
+    return grid
 
 
-def eval_at(scores, preds, labels, lam, macs):
-    e = exits_of(scores, lam)
-    used = preds[np.arange(len(e)), e]
-    right9 = preds[:, 8] == labels
-    z = used != preds[:, 8]
-    e1 = z & (used != labels) & right9
-    hist = np.bincount(e, minlength=9) / len(e)
+def evaluate_at(scores, predictions, labels, threshold, mac_fractions):
+    # Compute savings, consistency risk, E1 harmful share, exit-9 accuracy, and disagreement-rate ratio at one threshold
+    exits = exits_of(scores, threshold)
+    used_predictions = predictions[np.arange(len(exits)), exits]
+    right_exit9 = predictions[:, 8] == labels
+    disagree = used_predictions != predictions[:, 8]
+    harmful = disagree & (used_predictions != labels) & right_exit9
+    histogram = np.bincount(exits, minlength=9) / len(exits)
+    if right_exit9.any() and (~right_exit9).any():
+        dis_ratio = float(disagree[~right_exit9].mean() / max(disagree[right_exit9].mean(), 1e-12))
+    else:
+        dis_ratio = float("nan")
     return {
-        "savings": 1.0 - float(hist @ macs),
-        "risk": float(z.mean()),
-        "share_e1": float(e1.sum() / max(z.sum(), 1)),
-        "acc9": float(right9.mean()),
-        "dis_ratio": float(z[~right9].mean() / max(z[right9].mean(), 1e-12)),
+        "savings": 1.0 - float(histogram @ mac_fractions),
+        "risk": float(disagree.mean()),
+        "share_e1": float(harmful.sum() / max(disagree.sum(), 1)),
+        "acc9": float(right_exit9.mean()),
+        "dis_ratio": dis_ratio,
     }
 
 
@@ -49,32 +57,46 @@ def main():
     args = parser.parse_args()
 
     with open(os.path.join(args.dir, "mac_fractions.json")) as f:
-        macs = np.array(json.load(f))
+        mac_fractions = np.array(json.load(f))
     with open(os.path.join(args.dir, "heads_log.json")) as f:
         heads_log = json.load(f)
     with open(os.path.join(args.dir, "summary_clean.json")) as f:
-        clean_sum = json.load(f)
+        clean_summary = json.load(f)
     print(f"Exit 8 accuracy: held-out head-train {heads_log[-1]['held_out_accuracy']:.3f} -> "
-          f"ImageNet val {clean_sum['accuracy_per_exit'][7]:.3f}\n")
+          f"ImageNet val {clean_summary['accuracy_per_exit'][7]:.3f}\n")
 
-    names = [n[:-4] for n in sorted(os.listdir(os.path.join(args.dir, "tables"))) if n.endswith(".npz")]
-    data = {}
-    for n in names:
-        d = np.load(os.path.join(args.dir, "tables", f"{n}.npz"))
-        perm = np.random.default_rng(0).permutation(len(d["labels"]))
-        half = len(perm) // 2
-        data[n] = {k: (d["scores"].astype(np.float32)[idx], d["preds"].astype(np.int64)[idx], d["labels"][idx])
-                   for k, idx in [("cal", perm[:half]), ("eval", perm[half:])]}
+    # Load clean and the 4 ImageNet-C domains, splitting each 50/50 into calibration and evaluation folds
+    tables_dir = os.path.join(args.dir, "tables")
+    domains = {}
+    for name in DOMAINS:
+        path = os.path.join(tables_dir, f"{name}.npz")
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Missing ImageNet table: {path}")
+        with np.load(path) as table:
+            scores = table["scores"].astype(np.float32)
+            preds = table["preds"].astype(np.int64)
+            labels = table["labels"]
+        order = np.random.default_rng(0).permutation(len(labels))
+        half = len(order) // 2
+        domains[name] = {
+            "cal": (scores[order[:half]], preds[order[:half]], labels[order[:half]]),
+            "eval": (scores[order[half:]], preds[order[half:]], labels[order[half:]]),
+        }
 
-    lam1 = float(LAMBDAS[ucb_index_fast(consistency_grid(*data["clean"]["cal"][:2]), EPS, DELTA)])
+    # M1 calibrates lambda once on clean cal; M2 recalibrates lambda on each domain's own cal half
+    clean_cal_scores, clean_cal_preds, _ = domains["clean"]["cal"]
+    threshold_m1 = float(LAMBDAS[ucb_index_fast(consistency_grid(clean_cal_scores, clean_cal_preds), EPS, DELTA)])
     print(f"{'domain':18s} {'M1 sav':>8s} {'M1 risk':>8s} {'M2 sav':>8s} {'M2 risk':>8s} "
           f"{'E1 share':>9s} {'acc 9':>7s} {'P(dis|9w)/P(dis|9r)':>20s}")
-    for n in ["clean"] + [x for x in names if x != "clean"]:
-        lam2 = float(LAMBDAS[ucb_index_fast(consistency_grid(*data[n]["cal"][:2]), EPS, DELTA)])
-        r1 = eval_at(*data[n]["eval"], lam1, macs)
-        r2 = eval_at(*data[n]["eval"], lam2, macs)
-        print(f"{n:18s} {r1['savings']:8.4f} {r1['risk']:8.4f} {r2['savings']:8.4f} {r2['risk']:8.4f} "
-              f"{r2['share_e1']:9.3f} {r2['acc9']:7.3f} {r2['dis_ratio']:20.2f}")
+    for name in DOMAINS:
+        cal_scores, cal_preds, _ = domains[name]["cal"]
+        threshold_m2 = float(LAMBDAS[ucb_index_fast(consistency_grid(cal_scores, cal_preds), EPS, DELTA)])
+        eval_scores, eval_preds, eval_labels = domains[name]["eval"]
+        metrics_m1 = evaluate_at(eval_scores, eval_preds, eval_labels, threshold_m1, mac_fractions)
+        metrics_m2 = evaluate_at(eval_scores, eval_preds, eval_labels, threshold_m2, mac_fractions)
+        print(f"{name:18s} {metrics_m1['savings']:8.4f} {metrics_m1['risk']:8.4f} "
+              f"{metrics_m2['savings']:8.4f} {metrics_m2['risk']:8.4f} "
+              f"{metrics_m2['share_e1']:9.3f} {metrics_m2['acc9']:7.3f} {metrics_m2['dis_ratio']:20.2f}")
 
 
 if __name__ == "__main__":

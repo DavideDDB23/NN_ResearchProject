@@ -19,61 +19,61 @@ def split_by_exit(features):
 
 
 def head_weights(state_dict):
-    weights = [state_dict[f"heads.{l}.classifier.weight"].numpy() for l in range(len(FEATURE_DIMS))]
-    biases = [state_dict[f"heads.{l}.classifier.bias"].numpy() for l in range(len(FEATURE_DIMS))]
+    # Weights and biases of the linear classifiers of heads 1..8
+    weights = [state_dict[f"heads.{head}.classifier.weight"].numpy() for head in range(len(FEATURE_DIMS))]
+    biases = [state_dict[f"heads.{head}.classifier.bias"].numpy() for head in range(len(FEATURE_DIMS))]
     return weights, biases
 
 
 def head_logits(features, weights, biases):
     # logits of exits 1..8 from cached features: (N, 8, C)
     blocks = split_by_exit(features)
-    return np.stack([f @ w.T + b for f, w, b in zip(blocks, weights, biases)], axis=1)
+    return np.stack([block @ weight.T + bias for block, weight, bias in zip(blocks, weights, biases)], axis=1)
 
 
-def distillation_loss(x, teacher, w, b):
+def distillation_loss(features, teacher, weight, bias):
     # KL(softmax of exit 9 || softmax of head), mean over rows
-    return F.kl_div(F.log_softmax(x @ w.T + b, dim=1), teacher, reduction="batchmean")
+    return F.kl_div(F.log_softmax(features @ weight.T + bias, dim=1), teacher, reduction="batchmean")
 
 
-def fit_head_counted(x, teacher, w0, b0, l2, max_iter=MAX_ITER):
-    # Full-batch L-BFGS on distillation loss + l2 * ||w - w0||^2; returns (w, b, closure_evaluations)
-    w = torch.tensor(w0, requires_grad=True)
-    b = torch.tensor(b0, requires_grad=True)
-    w_start = torch.tensor(w0)
-    optimizer = torch.optim.LBFGS([w, b], max_iter=max_iter, line_search_fn="strong_wolfe")
-    count = [0]
+def fit_head(features, teacher, source_weight, source_bias, l2, max_iter=MAX_ITER):
+    # Full-batch L-BFGS minimizing KL(exit9 || head) + l2 * ||weight - source_weight||^2 from the source head.
+    # Also returns the number of closure evaluations so adaptation_cost.py can account for training MACs.
+    weight = torch.tensor(source_weight, requires_grad=True)
+    bias = torch.tensor(source_bias, requires_grad=True)
+    anchor = torch.tensor(source_weight)
+    optimizer = torch.optim.LBFGS([weight, bias], max_iter=max_iter, line_search_fn="strong_wolfe")
+    evaluations = 0
 
     def closure():
-        count[0] += 1
+        nonlocal evaluations
+        evaluations += 1
         optimizer.zero_grad()
-        loss = distillation_loss(x, teacher, w, b) + l2 * ((w - w_start) ** 2).sum()
+        loss = distillation_loss(features, teacher, weight, bias) + l2 * ((weight - anchor) ** 2).sum()
         loss.backward()
         return loss
 
     optimizer.step(closure)
-    return w.detach(), b.detach(), count[0]
-
-
-def fit_head(x, teacher, w0, b0, l2, max_iter=MAX_ITER):
-    w, b, _ = fit_head_counted(x, teacher, w0, b0, l2, max_iter=max_iter)
-    return w, b
+    return weight.detach(), bias.detach(), evaluations
 
 
 def adapt_heads(train_features, train_exit9, val_features, val_exit9, weights, biases, l2_grid=L2_GRID):
-    # Re-fits every head on train rows, choosing L2 per head by lowest distillation loss on held-out val rows
-    t_train = F.softmax(torch.as_tensor(np.asarray(train_exit9), dtype=torch.float32), dim=1)
-    t_val = F.softmax(torch.as_tensor(np.asarray(val_exit9), dtype=torch.float32), dim=1)
+    # Re-fits every head on the train rows, choosing the L2 strength of each head by the lowest distillation loss on
+    # the held-out val rows
+    train_teacher = F.softmax(torch.as_tensor(np.asarray(train_exit9), dtype=torch.float32), dim=1)
+    val_teacher = F.softmax(torch.as_tensor(np.asarray(val_exit9), dtype=torch.float32), dim=1)
     new_weights, new_biases, chosen = [], [], []
-    for x_tr, x_val, w0, b0 in zip(split_by_exit(train_features), split_by_exit(val_features), weights, biases):
-        x_tr, x_val = torch.as_tensor(x_tr), torch.as_tensor(x_val)
+    train_blocks, val_blocks = split_by_exit(train_features), split_by_exit(val_features)
+    for train_block, val_block, source_weight, source_bias in zip(train_blocks, val_blocks, weights, biases):
+        train_block, val_block = torch.as_tensor(train_block), torch.as_tensor(val_block)
         best = None
         for l2 in l2_grid:
-            w, b = fit_head(x_tr, t_train, w0, b0, l2)
+            weight, bias, _ = fit_head(train_block, train_teacher, source_weight, source_bias, l2)
             with torch.no_grad():
-                val_loss = distillation_loss(x_val, t_val, w, b).item()
-            if best is None or val_loss < best[0]:
-                best = (val_loss, w, b, l2)
-        new_weights.append(best[1].numpy())
-        new_biases.append(best[2].numpy())
-        chosen.append(best[3])
+                val_loss = distillation_loss(val_block, val_teacher, weight, bias).item()
+            if best is None or val_loss < best["val_loss"]:
+                best = {"val_loss": val_loss, "weight": weight, "bias": bias, "l2": l2}
+        new_weights.append(best["weight"].numpy())
+        new_biases.append(best["bias"].numpy())
+        chosen.append(best["l2"])
     return new_weights, new_biases, chosen

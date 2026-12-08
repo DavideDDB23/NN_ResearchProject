@@ -1,5 +1,5 @@
-# Real batch-1 eager latency of ResNet-20 (joint, seed 0) on CPU (1 thread) and MPS,
-# compared with MAC savings on clean test data and M2 at severity 3 (mean over 15 standard corruptions).
+# Real batch-1 eager latency of ResNet-20 (joint, seed 0) on CPU (1 thread) and MPS, compared with the MAC savings
+# on clean test data and of M2 at severity 3 (mean over the 15 standard corruptions).
 # Usage (run with the machine idle): python scripts/05_reality_check/latency.py
 
 import argparse
@@ -16,55 +16,63 @@ from eesavings.online import half_pools, tables, ucb_lambda
 from eesavings.train import load_model
 
 
-def plain(model, x):
-    out = F.relu(model.bn1(model.conv1(x)))
+def plain_forward(model, image):
+    # ResNet-20 without the exit heads
+    out = F.relu(model.bn1(model.conv1(image)))
     for block in model.blocks():
         out = block(out)
     return model.fc(F.avg_pool2d(out, out.size(3)).flatten(1)).argmax(1).item()
 
 
-def early_exit(model, x, stop):
-    out = F.relu(model.bn1(model.conv1(x)))
-    for l, block in enumerate(model.blocks()):
+def forward_until_exit(model, image, exit_index):
+    # Runs the network up to exit `exit_index` (8 = the whole network), computing the softmax score of every head
+    # on the way as a real early exit does
+    out = F.relu(model.bn1(model.conv1(image)))
+    for index, block in enumerate(model.blocks()):
         out = block(out)
-        if l < 8:
-            head = model.heads[l]
+        if index < 8:
+            head = model.heads[index]
             score = F.softmax(head.classifier(head.features(out)), dim=1).max().item()
-            if l == stop or score > 2.0:
-                return l
+            if index == exit_index or score > 2.0:  # score > 2 is never true: it only times the threshold test
+                return index
     return model.fc(F.avg_pool2d(out, out.size(3)).flatten(1)).argmax(1).item()
 
 
-def timed(fn, device, warmup, reps):
+def median_time_ms(device, warmup, reps, function, *arguments):
+    # Median time of function(*arguments) in milliseconds, after `warmup` calls that are not timed
     for _ in range(warmup):
-        fn()
-    ts = []
+        function(*arguments)
+    times = []
     for _ in range(reps):
         if device == "mps":
             torch.mps.synchronize()
-        t = time.perf_counter()
-        fn()
+        start = time.perf_counter()
+        function(*arguments)
         if device == "mps":
             torch.mps.synchronize()
-        ts.append(time.perf_counter() - t)
-    return float(np.median(ts)) * 1000
+        times.append(time.perf_counter() - start)
+    return float(np.median(times)) * 1000
+
+
+def exit_histogram(logits, threshold):
+    # Share of the inputs that leave at each of the 9 exits
+    scores, _ = tables(logits)
+    above = scores > threshold
+    exits = np.where(above.any(axis=1), above.argmax(axis=1), 8)
+    return np.bincount(exits, minlength=9) / len(exits)
 
 
 def exit_histograms(dataset, cifar_dir):
-    cal_rows, stream_rows = half_pools()
+    # Exits of the UCB threshold on clean data, and mean exits of M2 (UCB recalibrated on each corruption) at
+    # severity 3
+    calibration_rows, stream_rows = half_pools()
     clean = load_logits(dataset, "joint", 0, cifar_dir=cifar_dir)
-
-    def hist(logits, lam):
-        s, _ = tables(logits)
-        above = s > lam
-        e = np.where(above.any(axis=1), above.argmax(axis=1), 8)
-        return np.bincount(e, minlength=9) / len(e)
-
-    h_clean = hist(clean[stream_rows], ucb_lambda(clean[cal_rows]))
-    h_shift = np.mean([hist(x[stream_rows], ucb_lambda(x[cal_rows]))
-                       for x in (load_logits(dataset, "joint", 0, c, 3, cifar_dir=cifar_dir) for c in CORRUPTIONS)],
-                      axis=0)
-    return h_clean, h_shift
+    clean_histogram = exit_histogram(clean[stream_rows], ucb_lambda(clean[calibration_rows]))
+    shifted_histograms = []
+    for corruption in CORRUPTIONS:
+        shifted = load_logits(dataset, "joint", 0, corruption, 3, cifar_dir=cifar_dir)
+        shifted_histograms.append(exit_histogram(shifted[stream_rows], ucb_lambda(shifted[calibration_rows])))
+    return clean_histogram, np.mean(shifted_histograms, axis=0)
 
 
 def main():
@@ -77,25 +85,28 @@ def main():
 
     torch.set_num_threads(1)
     devices = ["cpu", "mps"] if torch.backends.mps.is_available() else ["cpu"]
-    for dataset, classes in [("cifar10", 10), ("cifar100", 100)]:
-        fr = fractions_of(dataset)
-        h_clean, h_shift = exit_histograms(dataset, args.cifar_dir)
+    for dataset, n_classes in [("cifar10", 10), ("cifar100", 100)]:
+        fractions = fractions_of(dataset)
+        clean_histogram, shifted_histogram = exit_histograms(dataset, args.cifar_dir)
         images, _ = cifar_arrays(dataset, "test", args.data_dir)
         for device in devices:
-            model = load_model(MultiExitResNet20(classes), f"{args.cifar_dir}/{dataset}/joint/seed0/model.pt")
+            model = load_model(MultiExitResNet20(n_classes), f"{args.cifar_dir}/{dataset}/joint/seed0/model.pt")
             model = model.to(device).eval()
-            x = to_tensor_batch(images[:1], dataset).to(device)
+            image = to_tensor_batch(images[:1], dataset).to(device)
             with torch.no_grad():
-                t0 = timed(lambda: plain(model, x), device, args.warmup, args.reps)
-                t = np.array([timed(lambda l=l: early_exit(model, x, l), device, args.warmup, args.reps)
-                              for l in range(9)])
-            rel = t / t0
-            print(f"{dataset} {device}: plain ResNet-20 {t0:.3f} ms/input")
-            print("   time / M0  " + " ".join(f"{v:6.3f}" for v in rel))
-            print("   MACs / M0  " + " ".join(f"{v:6.3f}" for v in fr))
-            for name, h in [("clean", h_clean), ("M2 sev 3", h_shift)]:
-                mac, lat = 1.0 - float(h @ fr), 1.0 - float(h @ rel)
-                print(f"   {name:8s}: MAC savings {mac:.3f}, latency savings {lat:.3f} ({lat / mac:.2f} of MAC)")
+                plain_time = median_time_ms(device, args.warmup, args.reps, plain_forward, model, image)
+                exit_times = np.array([median_time_ms(device, args.warmup, args.reps, forward_until_exit,
+                                                      model, image, exit_index)
+                                       for exit_index in range(9)])
+            relative_times = exit_times / plain_time
+            print(f"{dataset} {device}: plain ResNet-20 {plain_time:.3f} ms/input")
+            print("   time / plain " + " ".join(f"{value:6.3f}" for value in relative_times))
+            print("   MACs / plain " + " ".join(f"{value:6.3f}" for value in fractions))
+            for name, histogram in [("clean", clean_histogram), ("M2 sev 3", shifted_histogram)]:
+                mac_savings = 1.0 - float(histogram @ fractions)
+                latency_savings = 1.0 - float(histogram @ relative_times)
+                print(f"   {name:8s}: MAC savings {mac_savings:.3f}, latency savings {latency_savings:.3f} "
+                      f"({latency_savings / mac_savings:.2f} of MAC)")
             print(flush=True)
 
 

@@ -1,5 +1,5 @@
-# Accuracy-compute frontier of the four training regimes (interpolated at fixed savings levels 0.1..0.5).
-# Used for Figure 3 (regime frontier inversion on CIFAR-100 at severity 3).
+# Accuracy-compute frontier of the four training regimes, interpolated at fixed savings levels 0.1..0.5 across
+# clean test data and severities 3 and 5. Figure 3 plots the CIFAR-100 severity-3 slice.
 # Usage: python scripts/03_diagnosis/regime_frontier.py
 
 import argparse
@@ -8,27 +8,31 @@ import os
 import numpy as np
 import pandas as pd
 
-from eesavings.analysis import CIFAR_DIR, LAMBDAS, all_runs, fractions_of, load_labels, load_logits
+from eesavings.analysis import CIFAR_DIR, all_runs, exits_all_lambdas, fractions_of, load_labels, load_logits
 from eesavings.data import CORRUPTIONS
 from eesavings.fys import softmax
 
 LEVELS = [0.1, 0.2, 0.3, 0.4, 0.5]
 
 
-def frontier(logits, labels, fr):
-    preds = logits.argmax(axis=2)
-    conf = softmax(logits, axis=-1).max(axis=2)
-    running_max = np.maximum.accumulate(conf[:, :-1], axis=1)
-    E = (running_max[None, :, :] <= LAMBDAS[:, None, None]).sum(axis=2) + 1
-    pe = preds[np.arange(len(labels))[None, :], E - 1]
-    acc = (pe == labels[None, :]).mean(axis=1)
-    sav = 1.0 - fr[E - 1].mean(axis=1)
-    order = np.argsort(sav)
-    s, a = sav[order], acc[order]
-    out = {f"acc@{lv}": float(np.interp(lv, s, a, left=np.nan, right=np.nan)) for lv in LEVELS}
-    out["acc9"] = float((preds[:, -1] == labels).mean())
-    out["max_sav"] = float(s.max())
-    return out
+def frontier(logits, labels, fractions):
+    # Sweep all thresholds in LAMBDAS to trace (savings, system accuracy), then linearly interpolate at LEVELS
+    predictions = logits.argmax(axis=2)
+    confidences = softmax(logits, axis=-1).max(axis=2)
+    exits = exits_all_lambdas(confidences)
+    exit_predictions = predictions[np.arange(len(labels))[None, :], exits - 1]
+    accuracy = (exit_predictions == labels[None, :]).mean(axis=1)
+    savings = 1.0 - fractions[exits - 1].mean(axis=1)
+    order = np.argsort(savings)
+    sorted_savings = savings[order]
+    sorted_accuracy = accuracy[order]
+    result = {
+        f"acc@{level}": float(np.interp(level, sorted_savings, sorted_accuracy, left=np.nan, right=np.nan))
+        for level in LEVELS
+    }
+    result["acc9"] = float((predictions[:, -1] == labels).mean())
+    result["max_sav"] = float(sorted_savings.max())
+    return result
 
 
 def main():
@@ -39,20 +43,33 @@ def main():
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
 
     rows = []
-    for ds, regime, seed in all_runs():
-        labels = load_labels(ds, regime, seed, args.cifar_dir)
-        fr = fractions_of(ds)
-        rows.append({"dataset": ds, "regime": regime, "seed": f"seed{seed}", "corruption": "clean", "severity": 0,
-                     **frontier(load_logits(ds, regime, seed, cifar_dir=args.cifar_dir), labels, fr)})
-        for corr in CORRUPTIONS:
-            for s in [3, 5]:
-                rows.append({"dataset": ds, "regime": regime, "seed": f"seed{seed}", "corruption": corr, "severity": s,
-                             **frontier(load_logits(ds, regime, seed, corr, s, args.cifar_dir), labels, fr)})
-        print(f"done {ds}/{regime}/seed{seed}", flush=True)
+    for dataset, regime, seed in all_runs():
+        labels = load_labels(dataset, regime, seed, args.cifar_dir)
+        fractions = fractions_of(dataset)
+        rows.append({
+            "dataset": dataset,
+            "regime": regime,
+            "seed": f"seed{seed}",
+            "corruption": "clean",
+            "severity": 0,
+            **frontier(load_logits(dataset, regime, seed, cifar_dir=args.cifar_dir), labels, fractions),
+        })
+        for corruption in CORRUPTIONS:
+            for severity in [3, 5]:
+                logits = load_logits(dataset, regime, seed, corruption, severity, args.cifar_dir)
+                rows.append({
+                    "dataset": dataset,
+                    "regime": regime,
+                    "seed": f"seed{seed}",
+                    "corruption": corruption,
+                    "severity": severity,
+                    **frontier(logits, labels, fractions),
+                })
+        print(f"done {dataset}/{regime}/seed{seed}", flush=True)
 
-    df = pd.DataFrame(rows)
-    df.to_csv(args.out, index=False)
-    print(f"saved {args.out} ({len(df)} rows)")
+    table = pd.DataFrame(rows)
+    table.to_csv(args.out, index=False)
+    print(f"saved {args.out} ({len(table)} rows)")
 
 
 if __name__ == "__main__":

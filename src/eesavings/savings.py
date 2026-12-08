@@ -1,4 +1,4 @@
-# Compute savings of an early-exit network in MACs relative to the plain ResNet-20 without intermediate heads.
+# Savings of an early-exit network in MACs, relative to the plain ResNet-20 without intermediate heads.
 # Exits are 1-indexed (1..L).
 
 import numpy as np
@@ -12,29 +12,22 @@ RESNET20_EXIT_MACS = {
 RESNET20_FULL_MACS = {"cifar10": 40551040, "cifar100": 40556800}
 
 
-def cost_fractions(cum_costs, full_cost=None):
-    cum_costs = np.asarray(cum_costs, dtype=float)
+def cost_fractions(cumulative_costs, full_cost=None):
+    # Relative MAC cost of each exit with respect to the plain backbone (full_cost)
+    cumulative_costs = np.asarray(cumulative_costs, dtype=float)
     if full_cost is None:
-        full_cost = cum_costs[-1]
-    return cum_costs / full_cost
+        full_cost = cumulative_costs[-1]
+    return cumulative_costs / full_cost
 
 
 def savings_from_exits(exits, fractions):
+    # Compute savings = 1 - mean relative MAC cost across the 1-indexed exits
     exits = np.asarray(exits)
     fractions = np.asarray(fractions, dtype=float)
     return 1.0 - fractions[exits - 1].mean(axis=-1)
 
 
 def exit_distribution(exits, n_exits):
+    # Share of inputs leaving at each exit 1..n_exits (pi_1 .. pi_L)
     exits = np.asarray(exits)
     return np.bincount(exits - 1, minlength=n_exits) / exits.size
-
-
-def per_exit_disagreement(exits, losses, n_exits):
-    exits = np.asarray(exits)
-    q = np.full(n_exits, np.nan)
-    for l in range(n_exits):
-        mask = exits == l + 1
-        if mask.any():
-            q[l] = np.mean(losses[mask])
-    return q

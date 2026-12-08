@@ -9,6 +9,7 @@
 
 import os
 import pickle
+from typing import Tuple
 
 import numpy as np
 import torch
@@ -39,11 +40,13 @@ CIFAR_C_FOLDER = {"cifar10": "CIFAR-10-C", "cifar100": "CIFAR-100-C"}
 
 
 def train_val_indices(n=N_TRAIN_FULL, n_val=N_VAL, seed=SPLIT_SEED):
-    perm = np.random.default_rng(seed).permutation(n)
-    return np.sort(perm[n_val:]), np.sort(perm[:n_val])
+    # Deterministic 45,000 train / 5,000 val split of the CIFAR training set
+    order = np.random.default_rng(seed).permutation(n)
+    return np.sort(order[n_val:]), np.sort(order[:n_val])
 
 
 def train_transform(dataset):
+    # Standard CIFAR training augmentation (random crop + flip) and channel normalization
     return transforms.Compose([
         transforms.RandomCrop(32, padding=4),
         transforms.RandomHorizontalFlip(),
@@ -53,6 +56,7 @@ def train_transform(dataset):
 
 
 def eval_transform(dataset):
+    # Channel normalization without augmentation for val/test evaluation
     return transforms.Compose([
         transforms.ToTensor(),
         transforms.Normalize(MEAN[dataset], STD[dataset]),
@@ -64,27 +68,28 @@ def _cifar_class(dataset):
 
 
 def cifar_datasets(dataset, data_dir="data", download=True):
-    cls = _cifar_class(dataset)
+    # Returns (train_subset, val_subset, test_set) with train augmentation only on train_subset
+    cifar_class = _cifar_class(dataset)
     root = os.path.join(data_dir, dataset)
-    train_full = cls(root, train=True, transform=train_transform(dataset), download=download)
-    train_full_eval = cls(root, train=True, transform=eval_transform(dataset), download=download)
-    test = cls(root, train=False, transform=eval_transform(dataset), download=download)
-    train_idx, val_idx = train_val_indices()
-    return Subset(train_full, train_idx), Subset(train_full_eval, val_idx), test
+    train_full = cifar_class(root, train=True, transform=train_transform(dataset), download=download)
+    train_full_eval = cifar_class(root, train=True, transform=eval_transform(dataset), download=download)
+    test = cifar_class(root, train=False, transform=eval_transform(dataset), download=download)
+    train_indices, val_indices = train_val_indices()
+    return Subset(train_full, train_indices), Subset(train_full_eval, val_indices), test
 
 
 def cifar_arrays(dataset, split, data_dir="data"):
     # Raw uint8 images (N, 32, 32, 3) and labels (N,) of "val" or "test"
     if split not in ("val", "test"):
         raise ValueError(f"split must be 'val' or 'test', got {split!r}")
-    cls = _cifar_class(dataset)
+    cifar_class = _cifar_class(dataset)
     root = os.path.join(data_dir, dataset)
     if split == "test":
-        d = cls(root, train=False, download=True)
-        return d.data, np.array(d.targets)
-    d = cls(root, train=True, download=True)
-    _, val_idx = train_val_indices()
-    return d.data[val_idx], np.array(d.targets)[val_idx]
+        test = cifar_class(root, train=False, download=True)
+        return test.data, np.array(test.targets)
+    train_full = cifar_class(root, train=True, download=True)
+    _, val_indices = train_val_indices()
+    return train_full.data[val_indices], np.array(train_full.targets)[val_indices]
 
 
 def load_cifar_c(dataset, corruption, data_dir="data"):
@@ -97,15 +102,24 @@ def load_cifar_c(dataset, corruption, data_dir="data"):
 
 def to_tensor_batch(images, dataset):
     # uint8 images (B, 32, 32, 3) -> normalized float tensor (B, 3, 32, 32)
-    x = torch.from_numpy(np.array(images, copy=True)).permute(0, 3, 1, 2).float() / 255.0
+    pixels = torch.from_numpy(np.array(images, copy=True)).permute(0, 3, 1, 2).float() / 255.0
     mean = torch.tensor(MEAN[dataset]).view(1, 3, 1, 1)
     std = torch.tensor(STD[dataset]).view(1, 3, 1, 1)
-    return (x - mean) / std
+    return (pixels - mean) / std
 
 
-def read_img_cls_data(path, model, dataset):
-    # Precomputed logits released with Fast yet Safe (metodj/RC-EENN): returns logits (N, L, C) and targets (N,)
+# ---- Imported verbatim from metodj/RC-EENN (commit 3db9a52, img_cls/utils.py) ----
+def read_img_cls_data(path: str, model: str, dataset: str) -> Tuple[np.array, np.array]:
     with open(f"{path}/{model}/{dataset}.p", "rb") as f:
         data = pickle.load(f)
-    logits, targets = data[0], data[1]
-    return np.transpose(logits, (1, 0, 2)), targets.astype(int)
+
+    if len(data) == 2:
+        logits, targets = data
+    else:
+        logits, targets, _ = data
+
+    logits = np.transpose(logits, (1, 0, 2))
+    targets = targets.astype(int)
+
+    return logits, targets
+# ---- End of imported code ----

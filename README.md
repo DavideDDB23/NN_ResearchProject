@@ -172,6 +172,12 @@ python scripts/05_reality_check/imagenet_analysis.py
 python scripts/06_figures/make_figures.py
 ```
 
+## Use of AI tools
+
+I used AI assistants to help implement and review the experimental code, clarify methods in the reference papers, prepare figures, and draft code comments and parts of the report. I designed the experimental comparisons and interpreted the results.
+
+During development, I checked the implementation by reproducing a published baseline on data released by its authors, comparing optimized routines with their reference implementations, and checking computational cost estimates with a separate profiling tool. I also used a second AI assistant to flag potential issues during code review. I investigated those issues, corrected the ones I confirmed, and reran the affected analyses before drawing conclusions.
+
 ## Third-party code and references
 
 Code copied directly from external repositories stays unmodified and is marked in place:

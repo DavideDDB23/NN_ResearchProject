@@ -32,7 +32,7 @@ def train_one(dataset, regime, seed, device, workers):
         torch.backends.cudnn.benchmark = True
     # Generator dedicato allo shuffle del train_loader; train_phase lo ri-semina all'inizio di ogni fase. I worker non
     # sono persistenti: a ogni epoch ripartono con un seed preso dal generator, quindi ordine e augmentation di una fase
-    # dipendono solo dal suo seed, anche quando disjoint e mixed allenano il backbone nello stesso processo.
+    # dipendono solo dal suo seed, anche quando disjoint o mixed allena prima il backbone nello stesso processo.
     generator = torch.Generator().manual_seed(seed)
     loader_args = dict(num_workers=workers, pin_memory=device == "cuda")
     train_loader = DataLoader(train_set, batch_size=BATCH_SIZE, shuffle=True, generator=generator, **loader_args)

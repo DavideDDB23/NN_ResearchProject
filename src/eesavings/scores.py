@@ -36,8 +36,8 @@ def _history_features(logits):
     return features
 
 
-# Fa il training di 8 logistic regression sui logits di clean validation per stimare se ciascun exit concorda con exit 9.
-# Salva un float costante se un exit ha sempre lo stesso target su tutto il validation set.
+# Fa il training di 8 logistic regression sui logits di clean validation per stimare se ciascun exit
+# concorda con exit 9. Salva un float costante se un exit ha sempre lo stesso target su tutto il validation set.
 def fit_cost_aware(val_logits):
     features = _history_features(val_logits)
     predictions = val_logits.argmax(axis=2)

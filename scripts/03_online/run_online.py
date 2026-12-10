@@ -112,7 +112,6 @@ def one_job(job):
     pd.DataFrame(summary).to_csv(path + ".tmp", index=False)
     os.replace(path + ".tmp", path)
     print(f"{job_id} done in {time.time() - start_time:.1f}s", flush=True)
-    return job_id
 
 
 # Unisce i file per job in due tabelle. online.csv.gz: per caso (network, domain), metodo e window, medie sulle
@@ -152,8 +151,7 @@ def main():
     todo = [job for job in jobs
             if args.force or not os.path.exists(os.path.join(OUT_DIR, "summary", f"{job_name(*job)}.csv"))]
     with Pool(args.workers) as pool:
-        for _ in pool.imap_unordered(one_job, todo, chunksize=1):
-            pass
+        pool.map(one_job, todo, chunksize=1)
     collect(jobs)
 
 

@@ -16,7 +16,8 @@ import pandas as pd
 import torch
 
 from eesavings.adaptation import N_FIT, adapt_heads, head_weights
-from eesavings.analysis import LAMBDAS, all_runs, consistency_losses, fractions_of, macs_of, run_dir, ucb_index
+from eesavings.analysis import (LAMBDAS, all_runs, consistency_losses, fractions_of, load_logits, macs_of, run_dir,
+                                ucb_index)
 from eesavings.data import CORRUPTIONS, N_TEST, NUM_CLASSES, SEVERITIES, load_cifar_c
 from eesavings.models import FEATURE_DIMS, MultiExitResNet20, default_device, predict
 from eesavings.train import load_model
@@ -71,10 +72,10 @@ def corruption_features(model, dataset, corruption, device):
     images, _ = load_cifar_c(dataset, corruption)
     features = np.zeros((len(images), N_TEST, sum(FEATURE_DIMS)), dtype=np.float16)
     for severity_index in range(len(images)):
-        # predict restituisce (logits, confidence, feature): qui serve solo il terzo elemento.
+        # predict restituisce (logits, feature): qui servono solo le feature.
         features[severity_index] = predict(
             model, images[severity_index], dataset, device, return_features=True
-        )[2].astype(np.float16)
+        )[1].astype(np.float16)
     return features
 
 
@@ -92,12 +93,11 @@ def analyse_run(run):
     # Split (adapt, cal, eval) da 4.000, 3.000 e 3.000 righe, uguali per tutte le network.
     splits = make_splits(N_SPLITS)
     # Le label servono solo alla scomposizione del risk: la scelta della threshold non le usa.
-    labels = np.load(f"{preds_dir}/test_labels.npy")
+    labels = np.load(os.path.join(preds_dir, "test_labels.npy"))
     # Weight e bias originali delle head 1..8: punto di partenza e anchor L2 dell'adaptation.
     weights, biases = head_weights(network_dir)
-    # Il model viene caricato solo se servono feature non salvate su disco.
-    model = None
-    device = None
+    # Il model viene caricato solo se servono feature non salvate su disco (seed 1 e 2).
+    model, device = None, default_device()
     rows = []
 
     # Aggiunge una riga di risultati: network, metodo, domain, split e valori di measure.
@@ -111,7 +111,7 @@ def analyse_run(run):
 
     # La threshold clean si calibra una volta per split e si riusa su tutti i domain shiftati (clean_threshold).
     # losses ed exits hanno shape (K, N): una riga per threshold di LAMBDAS.
-    logits = np.load(f"{preds_dir}/test_logits.npy")
+    logits = load_logits(dataset, regime, seed)
     losses, exits = consistency_losses(logits)
     correct = correct_of(logits)
     clean_threshold_index = {}
@@ -121,20 +121,19 @@ def analyse_run(run):
                measure(losses, exits, correct, clean_threshold_index[split_index], eval_rows, fractions))
 
     for corruption in CORRUPTIONS:
-        # mmap_mode="r" legge dal disco solo la severity che serve, senza caricare tutto l'array.
-        corruption_logits = np.load(f"{preds_dir}/cifar_c/{corruption}_logits.npy", mmap_mode="r")
-        features_path = f"{preds_dir}/cifar_c/{corruption}_features.npy"
+        # Feature salvate su disco, lette con mmap_mode="r" solo nella severity che serve, oppure ricalcolate.
+        features_path = os.path.join(preds_dir, "cifar_c", f"{corruption}_features.npy")
         if os.path.exists(features_path):
             all_features = np.load(features_path, mmap_mode="r")
         else:
             if model is None:
-                device = default_device()
-                model = load_model(MultiExitResNet20(NUM_CLASSES[dataset]), f"{network_dir}/model.pt").to(device).eval()
+                model = load_model(MultiExitResNet20(NUM_CLASSES[dataset]), os.path.join(network_dir, "model.pt"))
+                model = model.to(device).eval()
             all_features = corruption_features(model, dataset, corruption, device)
 
         for severity in SEVERITIES:
-            # Severity 1..5 -> indice 0..4: logits (10000, 9, C) e feature (10000, 4352).
-            logits = np.asarray(corruption_logits[severity - 1])
+            # Severity 1..5 -> indice 0..4 nell'array delle feature: logits (10000, 9, C) e feature (10000, 4352).
+            logits = load_logits(dataset, regime, seed, corruption, severity)
             features = np.asarray(all_features[severity - 1])
             losses, exits = consistency_losses(logits)
             correct = correct_of(logits)
@@ -179,9 +178,8 @@ def main():
 
     os.makedirs(os.path.join(OUT_DIR, "runs"), exist_ok=True)
     todo = [run for run in all_runs() if args.force or not os.path.exists(run_file(*run))]
-    if todo:
-        with Pool(args.workers) as pool:
-            pool.map(analyse_run, todo, chunksize=1)
+    with Pool(args.workers) as pool:
+        pool.map(analyse_run, todo, chunksize=1)
 
     results = pd.concat([pd.read_csv(run_file(*run)) for run in all_runs()], ignore_index=True)
     results[COLUMNS].to_csv("results/offline.csv.gz", index=False)

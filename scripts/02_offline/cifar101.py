@@ -10,7 +10,6 @@ import os
 
 import numpy as np
 import pandas as pd
-import torch
 
 from eesavings.analysis import REGIMES, SEEDS, fractions_of, load_logits, run_dir
 from eesavings.models import MultiExitResNet20, predict
@@ -25,7 +24,6 @@ FRACTIONS = fractions_of("cifar10")
 
 # Esegue ogni network CIFAR-10 sulle 2.000 immagini di CIFAR-10.1 (su CPU) e salva label e logits (2000, 9, 10).
 def export_logits():
-    torch.set_num_threads(1)
     os.makedirs(OUT_DIR, exist_ok=True)
     images = np.load(os.path.join(DATA_DIR, "cifar10.1_v6_data.npy"), allow_pickle=False)
     labels = np.load(os.path.join(DATA_DIR, "cifar10.1_v6_labels.npy"), allow_pickle=False).astype(int)
@@ -76,9 +74,9 @@ def main():
     # Le 2.000 immagini di CIFAR-10.1 divise in due metà fisse da 1.000.
     order = np.random.default_rng(0).permutation(len(np.load(os.path.join(OUT_DIR, "labels.npy"))))
     half_a, half_b = order[:len(order) // 2], order[len(order) // 2:]
-    # Il test clean CIFAR-10 diviso in due metà casuali da 5.000 con seed 0: una per calibrare clean_threshold e
-    # l'altra per i fold clean. Le righe restano nell'ordine della permutazione, così i primi 1.000 indici di ogni
-    # metà sono un campione casuale.
+    # Il test clean CIFAR-10 diviso in due metà casuali da 5.000 con seed 0: la prima calibra clean_threshold e i
+    # primi 1.000 indici di ogni metà sono i due fold clean. Le righe restano nell'ordine della permutazione, così
+    # quei 1.000 indici sono un campione casuale.
     clean_order = np.random.default_rng(0).permutation(10000)
     calibration_rows, other_rows = clean_order[:5000], clean_order[5000:]
     results = []

@@ -12,12 +12,15 @@ from torch import nn
 from torch.nn import init
 from torch.utils.flop_counter import FlopCounterMode
 
+from eesavings.data import to_tensor_batch
+
 N_EXITS = 9
 # Dimensione delle feature flattened (canali x 4 x 4) degli exit intermedi 1..8: 256, 512 o 1024.
 FEATURE_DIMS = [16 * 16] * 3 + [32 * 16] * 3 + [64 * 16] * 2
 
 
-# Codice copiato senza modifiche da Yerlan Idelbayev, anche Pomponi (jaryP/ConfidenceBranchNetwok, models/resnet.py) parte dallo stesso codice.
+# Codice copiato senza modifiche da Yerlan Idelbayev, anche Pomponi (jaryP/ConfidenceBranchNetwok, models/resnet.py)
+# parte dallo stesso codice.
 
 # Initialization Kaiming normal dei weight di ogni Linear e Conv2d (applicata con model.apply).
 def _weights_init(m):
@@ -38,7 +41,8 @@ class LambdaLayer(nn.Module):
 
 
 # Blocco residuo della ResNet-20: due conv 3x3 con BatchNorm più lo shortcut. Quando cambiano risoluzione o canali,
-# l'option A dimezza la feature map (x[:, :, ::2, ::2]) (fa subsampling) e aggiunge zero padding, senza parametri trainable.
+# l'option A dimezza la feature map (x[:, :, ::2, ::2]) (fa subsampling) e aggiunge zero padding,
+# senza parametri trainable.
 class BasicBlock(nn.Module):
     expansion = 1
 
@@ -87,7 +91,8 @@ class PooledHead(nn.Module):
         self.max_pool = nn.MaxPool2d(size // 4)
         self.avg_pool = nn.AvgPool2d(size // 4)
         self.classifier = nn.Linear(channels * 16, num_classes)
-        # Layer non usato, tenuto solo perché i checkpoint salvati si carichino con strict=True.
+        # Layer non usato, tenuto solo perché i checkpoint salvati si carichino con strict=True. Il forward lo calcola
+        # comunque, quindi i MAC delle head lo includono (al più 1.024 per head, su 40,6 milioni della ResNet-20).
         self.confidence = nn.Linear(channels * 16, 1)
 
     # Feature pooled di un exit: (B, canali, size, size) -> mix 4x4 (B, canali, 4, 4) -> flattened (B, canali * 16).
@@ -129,30 +134,28 @@ class MultiExitResNet20(nn.Module):
     def blocks(self):
         return list(self.layer1) + list(self.layer2) + list(self.layer3)
 
-    # Restituisce logits (B, 9, C) e confidence (B, 9); con return_features=True anche la lista delle 8 feature pooled.
+    # Restituisce i logits (B, 9, C); con return_features=True anche la lista delle 8 feature pooled.
     def forward(self, x, return_features=False):
         # Stem: conv 3x3 da 3 a 16 canali, (B, 3, 32, 32) -> (B, 16, 32, 32).
         out = F.relu(self.bn1(self.conv1(x)))
-        logits, confidences, features = [], [], []
+        logits, features = [], []
         for index, block in enumerate(self.blocks()):
             out = block(out)
             # Dopo ciascuno dei blocchi 1..8 si calcola l'exit corrispondente; il blocco 9 non ha head.
             if index < N_EXITS - 1:
-                head_logits, head_confidence, head_features = self.heads[index](out)
+                # La confidence della head si scarta: l'early exit usa la max softmax dei logits.
+                head_logits, _, head_features = self.heads[index](out)
                 logits.append(head_logits)
-                confidences.append(head_confidence)
                 features.append(head_features)
         # Exit 9: average pooling globale (B, 64, 8, 8) -> (B, 64), poi fc.
         pooled = F.avg_pool2d(out, out.size(3)).flatten(1)
         logits.append(self.fc(pooled))
-        # La confidence di exit 9 vale sempre 1: con una threshold <= 1 ogni input esce al più tardi a exit 9.
-        confidences.append(torch.ones_like(confidences[0]))
 
-        # Liste di 9 elementi con shape (B, C) e (B,) -> tensor (B, 9, C) e (B, 9).
-        logits, confidences = torch.stack(logits, dim=1), torch.stack(confidences, dim=1)
+        # Lista di 9 elementi con shape (B, C) -> tensor (B, 9, C).
+        logits = torch.stack(logits, dim=1)
         if return_features:
-            return logits, confidences, features
-        return logits, confidences
+            return logits, features
+        return logits
 
     # Moduli del backbone, incluso fc (exit 9): tutto tranne le 8 head intermedie.
     def backbone_modules(self):
@@ -233,27 +236,20 @@ def default_device():
     return "cpu"
 
 
-# Esegue la network a batch su immagini uint8 (N, 32, 32, 3) e restituisce logits (N, 9, C), confidence (N, 9)
-# e, se richiesto, le feature delle 8 head concatenate in (N, 4352).
+# Esegue la network a batch su immagini uint8 (N, 32, 32, 3) e restituisce i logits (N, 9, C) e le feature delle
+# 8 head concatenate in (N, 4352), oppure None al posto delle feature se return_features è False.
 def predict(model, images, dataset, device, batch_size=1000, return_features=False):
-    # Import dentro la funzione: data.py viene caricato solo quando si chiama predict.
-    from eesavings.data import to_tensor_batch
-
     model.eval()
-    logits, confidences, features = [], [], []
+    logits, features = [], []
     with torch.no_grad():
         for start in range(0, len(images), batch_size):
             batch = to_tensor_batch(images[start:start + batch_size], dataset).to(device)
             if return_features:
-                batch_logits, batch_confidences, batch_features = model(batch, return_features=True)
+                batch_logits, batch_features = model(batch, return_features=True)
                 # Le 8 feature, da 256 a 1024 colonne ciascuna, diventano un'unica matrice (B, 4352).
                 features.append(torch.cat(batch_features, dim=1).cpu())
             else:
-                batch_logits, batch_confidences = model(batch)
+                batch_logits = model(batch)
             logits.append(batch_logits.cpu())
-            confidences.append(batch_confidences.cpu())
     # I risultati dei singoli batch vengono concatenati sull'asse 0 e convertiti in array numpy.
-    outputs = [torch.cat(logits).numpy(), torch.cat(confidences).numpy()]
-    if return_features:
-        outputs.append(torch.cat(features).numpy())
-    return tuple(outputs)
+    return torch.cat(logits).numpy(), (torch.cat(features).numpy() if return_features else None)

@@ -5,7 +5,6 @@ recalibrated_threshold. Figura 3: stream online con shift a gradino. Ogni metodo
 una breve descrizione e lo stesso colore in tutte le figure.
 """
 
-import argparse
 import os
 
 import matplotlib
@@ -18,6 +17,8 @@ from matplotlib.transforms import blended_transform_factory
 
 from eesavings.analysis import DATASETS, EPS, REGIMES
 
+# Cartella delle figure, relativa alla root della repo.
+OUT_DIR = "docs/figures"
 # Le curve online sono salvate a blocchi di BLOCK input (come in run_online.py) e disegnate a step di STEP input.
 BLOCK = 100
 STEP = 500
@@ -60,7 +61,7 @@ def title_above_legend(fig, legend, text):
 # Figura 1: savings offline al variare della severity per clean_threshold, recalibrated_threshold e head_adaptation,
 # un pannello per dataset e regime.
 # La severity 0 è il clean; ogni punto è la media sulle 15 corruption standard, sugli split e sulle network.
-def fig1_offline_savings(out_dir):
+def fig1_offline_savings():
     results = pd.read_csv("results/offline.csv.gz")
     groups = ["dataset", "regime", "method", "severity"]
     # Ogni network ha lo stesso numero di righe per severity, quindi la media sulle righe è la media delle network.
@@ -108,7 +109,7 @@ def fig1_offline_savings(out_dir):
                             bbox_to_anchor=(0.5, 1.0), ncol=3, frameon=False, columnspacing=2.4)
         title_above_legend(fig, legend, f"Offline savings at ε = {EPS} under shift (max softmax score, mean over the "
                                         "15 CIFAR-C corruptions)")
-        path = os.path.join(out_dir, "fig1_savings_by_method.png")
+        path = os.path.join(OUT_DIR, "fig1_savings_by_method.png")
         fig.savefig(path)
         plt.close(fig)
     print("saved", path)
@@ -116,7 +117,7 @@ def fig1_offline_savings(out_dir):
 
 # Figura 2: share E1, E2 ed E3 del consistency risk realizzato alla threshold di recalibrated_threshold (stacked bar
 # che sommano a 1) per severity, con l'accuracy di exit 9 sovrapposta come linea.
-def fig2_consistency_decomposition(out_dir):
+def fig2_consistency_decomposition():
     results = pd.read_csv("results/offline.csv.gz")
     # Sul clean (severity 0) la threshold clean è anche quella di recalibrated_threshold, quindi entrano le righe clean.
     recalibrated = results[results.method.isin(["clean", "recalibrated_threshold"])]
@@ -160,7 +161,7 @@ def fig2_consistency_decomposition(out_dir):
         legend = fig.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=2,
                             frameon=False, columnspacing=1.6)
         title_above_legend(fig, legend, "Consistency risk at the λ of recalibrated_threshold, split into E1 + E2 + E3")
-        path = os.path.join(out_dir, "fig2_consistency_decomposition.png")
+        path = os.path.join(OUT_DIR, "fig2_consistency_decomposition.png")
         fig.savefig(path)
         plt.close(fig)
     print("saved", path)
@@ -192,7 +193,7 @@ def coarse(values):
 # Figura 3: stream online a severity 3 (10.000 input clean, poi 30.000 shiftati), medie su network e corruption.
 # Colonne = dataset; in alto il consistency risk, in basso i net savings, con il nome di ogni metodo a destra
 # all'altezza della sua media sugli ultimi 10.000 input (zona evidenziata).
-def fig3_online_step_shift(out_dir):
+def fig3_online_step_shift():
     curves = pd.read_csv("results/online_curves.csv.gz")
     methods = ["clean_threshold", "recalibrated_threshold", "controller", "controller_cost_aware",
                "controller_maps_oracle"]
@@ -233,21 +234,18 @@ def fig3_online_step_shift(out_dir):
                             bbox_to_anchor=(0.5, 0.915), ncol=2, frameon=False, handlelength=2.6, columnspacing=1.6)
         title_above_legend(fig, legend, "Online stream at severity 3: 10,000 clean inputs, then 30,000 shifted "
                                         "(mean over networks and corruptions)")
-        path = os.path.join(out_dir, "fig3_online_step_shift.png")
+        path = os.path.join(OUT_DIR, "fig3_online_step_shift.png")
         fig.savefig(path)
         plt.close(fig)
     print("saved", path)
 
 
-# Genera le tre figure nella cartella --out-dir.
+# Genera le tre figure in OUT_DIR.
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--out-dir", default="docs/figures")
-    args = parser.parse_args()
-    os.makedirs(args.out_dir, exist_ok=True)
-    fig1_offline_savings(args.out_dir)
-    fig2_consistency_decomposition(args.out_dir)
-    fig3_online_step_shift(args.out_dir)
+    os.makedirs(OUT_DIR, exist_ok=True)
+    fig1_offline_savings()
+    fig2_consistency_decomposition()
+    fig3_online_step_shift()
 
 
 if __name__ == "__main__":

@@ -32,13 +32,13 @@ def export_network(network_dir, dataset, device, save_features):
     for corruption in CORRUPTIONS:
         # images (5, 10000, 32, 32, 3) -> (50000, 32, 32, 3) per predict; i logits tornano a (5, 10000, 9, C).
         images, _ = load_cifar_c(dataset, corruption)
-        result = predict(model, images.reshape(-1, 32, 32, 3), dataset, device, return_features=save_features)
+        logits, features = predict(model, images.reshape(-1, 32, 32, 3), dataset, device, return_features=save_features)
         shape = (len(SEVERITIES), N_TEST)
-        np.save(os.path.join(out, "cifar_c", f"{corruption}_logits.npy"), result[0].reshape(*shape, N_EXITS, -1))
+        np.save(os.path.join(out, "cifar_c", f"{corruption}_logits.npy"), logits.reshape(*shape, N_EXITS, -1))
         if save_features:
             # Feature in float16, (5, 10000, 4352): circa 6.5 GB su disco per ogni network con seed 0.
             np.save(os.path.join(out, "cifar_c", f"{corruption}_features.npy"),
-                    result[2].astype(np.float16).reshape(*shape, -1))
+                    features.astype(np.float16).reshape(*shape, -1))
 
     # Le label di test si salvano per ultime: se il file esiste, l'export della network è completo.
     np.save(os.path.join(out, "test_labels.npy"), cifar_arrays(dataset, "test")[1])

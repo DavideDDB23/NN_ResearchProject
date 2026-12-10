@@ -11,8 +11,6 @@ import time
 import torch
 import torch.nn.functional as F
 
-from eesavings.analysis import REGIMES
-
 # Fasi di training: "backbone" fa il training solo di exit 9, "all" tutti gli exit, "all_sd" tutti gli exit con
 # self-distillation, "heads" solo gli exit 1..8 con frozen backbone.
 PHASES = ["backbone", "all", "all_sd", "heads"]
@@ -88,7 +86,7 @@ def accuracy_per_exit(model, loader, device):
     with torch.no_grad():
         for images, labels in loader:
             images, labels = images.to(device), labels.to(device)
-            logits, _ = model(images)
+            logits = model(images)
             # logits (B, 9, C) -> classi predette (B, 9); il confronto con labels[:, None] vale per tutti gli exit,
             # e la somma sull'asse 0 conta le risposte giuste di ogni exit, shape (9,).
             hits = (logits.argmax(dim=2) == labels[:, None]).sum(dim=0)
@@ -97,18 +95,16 @@ def accuracy_per_exit(model, loader, device):
     return (correct.float() / total).tolist()
 
 
-# Fa il training del model per una fase e registra dopo ogni epoch la training loss e validation accuracy
-# di ogni exit. Restituisce la lista delle righe di log, una per epoch.
-def train_phase(model, phase, train_loader, val_loader, epochs, device, log_path=None, seed=None):
-    assert phase in PHASES, phase
-    if seed is not None:
-        # Il seed cambia con la fase, così la fase 2 di mixed non ripete l'ordine dei mini-batch della fase 1.
-        phase_seed = 1000 * seed + PHASES.index(phase)
-        torch.manual_seed(phase_seed)
-        if getattr(train_loader, "generator", None) is not None:
-            train_loader.generator.manual_seed(phase_seed)
+# Fa il training del model per una fase e registra in log_path, dopo ogni epoch, la training loss e la validation
+# accuracy di ogni exit.
+def train_phase(model, phase, train_loader, val_loader, epochs, device, log_path, seed):
+    # Il seed cambia con la fase, così la fase 2 di mixed non ripete l'ordine dei mini-batch della fase 1.
+    phase_seed = 1000 * seed + PHASES.index(phase)
+    torch.manual_seed(phase_seed)
+    train_loader.generator.manual_seed(phase_seed)
     if phase == "heads":
-        # Freeze dei weight del backbone; le BatchNorm statistics del backbone restano fisse durante il training delle head.
+        # Freeze dei weight del backbone; le BatchNorm statistics del backbone restano fisse durante il training
+        # delle head.
         model.freeze_backbone()
     # Con il backbone frozen i suoi parametri hanno requires_grad=False e non vengono passati a SGD.
     parameters = [parameter for parameter in phase_parameters(model, phase) if parameter.requires_grad]
@@ -126,8 +122,8 @@ def train_phase(model, phase, train_loader, val_loader, epochs, device, log_path
         total_loss, n_seen = 0.0, 0
         for images, labels in train_loader:
             images, labels = images.to(device), labels.to(device)
-            # logits (B, 9, C); le confidence delle head non servono al training.
-            logits, _ = model(images)
+            # Logits dei 9 exit, shape (B, 9, C).
+            logits = model(images)
             loss = phase_loss(phase, logits, labels)
             # Step di SGD: azzera i gradient del batch precedente, calcola quelli nuovi e aggiorna i parametri.
             optimizer.zero_grad()
@@ -150,12 +146,10 @@ def train_phase(model, phase, train_loader, val_loader, epochs, device, log_path
                     for exit_index, accuracy in enumerate(val_accuracy)})
         rows.append(row)
         # Il log su disco viene riscritto a ogni epoch, così resta aggiornato anche se il training si interrompe.
-        if log_path is not None:
-            write_log(rows, log_path)
+        write_log(rows, log_path)
         print(f"{phase} epoch {epoch}/{epochs} loss {row['train_loss']:.3f} "
               f"val acc exit 1 {val_accuracy[0]:.3f} exit 9 {val_accuracy[-1]:.3f} ({row['epoch_time']:.0f}s)",
               flush=True)
-    return rows
 
 
 # Scrive le righe di log (una per epoch) in un file CSV.
@@ -180,11 +174,11 @@ def load_model(model, path):
     return model
 
 
-# Fa il training del backbone della fase 1 e lo salva, condiviso da disjoint e mixed; se il checkpoint esiste già non fa nulla.
-def train_backbone(make_model, train_loader, val_loader, epochs, device, backbone_dir, seed=None):
+# Fa il training del backbone della fase 1 e lo salva, condiviso da disjoint e mixed;
+# se il checkpoint esiste già non fa nulla.
+def train_backbone(make_model, train_loader, val_loader, epochs, device, backbone_dir, seed):
     backbone_path = os.path.join(backbone_dir, "model.pt")
     if os.path.exists(backbone_path):
-        print("skip", backbone_dir, "(already trained)")
         return
     os.makedirs(backbone_dir, exist_ok=True)
     model = make_model().to(device)
@@ -193,13 +187,8 @@ def train_backbone(make_model, train_loader, val_loader, epochs, device, backbon
     save_model(model, backbone_path)
 
 
-# Fa il training di un regime per 2 * epochs epoch totali e salva il checkpoint; se esiste già lo carica e basta.
-def train_regime(make_model, regime, train_loader, val_loader, epochs, device, run_dir, backbone_dir, seed=None):
-    assert regime in REGIMES, regime
-    model_path = os.path.join(run_dir, "model.pt")
-    if os.path.exists(model_path):
-        print("skip", run_dir, "(already trained)")
-        return load_model(make_model(), model_path)
+# Fa il training di un regime per 2 * epochs epoch totali e salva il checkpoint in run_dir.
+def train_regime(make_model, regime, train_loader, val_loader, epochs, device, run_dir, backbone_dir, seed):
     os.makedirs(run_dir, exist_ok=True)
     log_path = os.path.join(run_dir, "log.csv")
 
@@ -217,5 +206,4 @@ def train_regime(make_model, regime, train_loader, val_loader, epochs, device, r
         phase = "heads" if regime == "disjoint" else "all"
         train_phase(model, phase, train_loader, val_loader, epochs, device, log_path, seed=seed)
 
-    save_model(model, model_path)
-    return model
+    save_model(model, os.path.join(run_dir, "model.pt"))

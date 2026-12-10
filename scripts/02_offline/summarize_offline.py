@@ -116,10 +116,9 @@ def main():
     print(f"\n3. Consistency risk decomposition at recalibrated_threshold (eps = {EPS}):")
     print(table.round(3).to_string())
 
-    # 4. clean_threshold viola spesso la consistency, ma il net accuracy gap G = E1 - E2 = acc9 - acc resta quasi
-    # sempre entro EPS. I suoi savings mostrano il calo che avviene già alla threshold clean; ricalibrare
-    # (recalibrated_threshold) toglie altri savings per poca accuracy. Le quote contano i casi (network, corruption,
-    # split).
+    # 4. Per clean_threshold: quota dei casi (network, corruption, split) con risk sopra EPS, quota con net accuracy
+    # gap G = E1 - E2 = acc9 - acc entro EPS e savings medi. Poi i savings che la recalibration
+    # (recalibrated_threshold) toglie e l'accuracy che restituisce rispetto a clean_threshold.
     clean_threshold = clean_threshold_rows.assign(G=clean_threshold_rows.E1 - clean_threshold_rows.E2)
     recalibration_cost = clean_threshold.groupby(["dataset", "severity"]).agg(
         clean_threshold_risk_above_eps=("risk", lambda risk: (risk > EPS).mean()),

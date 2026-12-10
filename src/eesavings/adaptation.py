@@ -74,7 +74,7 @@ def fit_head(features, teacher, source_weight, source_bias, l2):
 # head sulle held_rows. features (N, 4352) e logits (N, 9, C) sono quelli originali di tutte le righe. Restituisce i
 # logits (N, 9, C) con le 8 head adattate e l'exit 9 originale, più i MAC del fit: ogni chiamata della closure di
 # L-BFGS fa forward e gradient dei weight del layer lineare (factor 2) sulle fit_rows. Sono esclusi i controlli di l2
-# sul holdout e le operazioni di softmax e KL.
+# sull'holdout e le operazioni di softmax e KL.
 def adapt_heads(features, logits, fit_rows, held_rows, weights, biases):
     # Il teacher è la softmax dei logits di exit 9: probabilità con shape (righe, C) per il fit e per la scelta di l2.
     fit_teacher = F.softmax(torch.as_tensor(np.asarray(logits[fit_rows, -1]), dtype=torch.float32), dim=1)

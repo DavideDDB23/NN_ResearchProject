@@ -43,12 +43,12 @@ def disjoint_pools(n=10000, seed=0):
     return np.sort(calibration), np.concatenate([np.sort(adaptation), np.sort(evaluation)])
 
 
-# Rango casuale fisso (seed 1) di ogni riga del pool: decide se la riga va nel holdout. Dipende dalla riga e non
+# Rango casuale fisso (seed 1) di ogni riga del pool: decide se la riga va nell'holdout. Dipende dalla riga e non
 # dall'ordine di arrivo, quindi la stessa immagine pescata più volte resta sempre nello stesso split.
 HOLDOUT_RANK = np.random.default_rng(1).permutation(N_POOL)
 
 
-# Dice se la riga del pool appartiene al holdout (una riga su 4) usato per decidere il restart della threshold.
+# Dice se la riga del pool appartiene all'holdout (una riga su 4) usato per decidere il restart della threshold.
 def is_holdout(row):
     return HOLDOUT_RANK[row] % HOLDOUT_EVERY == HOLDOUT_EVERY - 1
 
@@ -259,7 +259,7 @@ def simulate(stream, base, fractions, dataset, method, threshold_init, seed):
             buffers[rep].append((domain, row, rate))
             if not is_holdout(row):
                 n_fit_rows[rep] += 1
-        # Fit delle map per le repetition in fase che hanno raccolto N_TARGET righe (escluso il holdout).
+        # Fit delle map per le repetition in fase che hanno raccolto N_TARGET righe (escluso l'holdout).
         for rep in [rep for rep in np.flatnonzero(in_phase) if n_fit_rows[rep] >= N_TARGET]:
             fit_rows = [entry for entry in buffers[rep] if not is_holdout(entry[1])]
             holdout_rows = [entry for entry in buffers[rep] if is_holdout(entry[1])]
@@ -277,7 +277,7 @@ def simulate(stream, base, fractions, dataset, method, threshold_init, seed):
                     [base["logits"][names[domain_index]][row] for domain_index, row, _ in holdout_rows])
                 holdout_weights = np.array([1.0 / rate for _, _, rate in holdout_rows])
                 risk, standard_error = risk_at(holdout_logits, holdout_weights, scale, bias, thresholds[rep])
-                # Regola operativa sul holdout: la threshold si ricalcola solo se il risk pesato dista da EPS
+                # Regola operativa sull'holdout: la threshold si ricalcola solo se il risk pesato dista da EPS
                 # più di RESTART_TEST standard error.
                 if abs(risk - EPS) > RESTART_TEST * standard_error:
                     thresholds[rep] = restart_lambda(holdout_logits, holdout_weights, fractions, scale, bias)

@@ -1,7 +1,7 @@
 """Definisce la ResNet-20 CIFAR con 9 exit, il conteggio dei MAC e l'inferenza a batch.
 
 Gli exit 1..8 sono PooledHead attaccate dopo i primi 8 blocchi residui; exit 9 è il
-classificatore finale della ResNet-20.
+classifier finale della ResNet-20.
 """
 
 import copy
@@ -17,8 +17,9 @@ N_EXITS = 9
 FEATURE_DIMS = [16 * 16] * 3 + [32 * 16] * 3 + [64 * 16] * 2
 
 
-# ---- Codice copiato senza modifiche da Yerlan Idelbayev, anche Pomponi (jaryP/ConfidenceBranchNetwok, models/resnet.py) parte dallo stesso codice.
-# Inizializzazione Kaiming normal dei pesi di ogni Linear e Conv2d (applicata con model.apply).
+# Codice copiato senza modifiche da Yerlan Idelbayev, anche Pomponi (jaryP/ConfidenceBranchNetwok, models/resnet.py) parte dallo stesso codice.
+
+# Initialization Kaiming normal dei weight di ogni Linear e Conv2d (applicata con model.apply).
 def _weights_init(m):
     classname = m.__class__.__name__
     #print(classname)
@@ -37,7 +38,7 @@ class LambdaLayer(nn.Module):
 
 
 # Blocco residuo della ResNet-20: due conv 3x3 con BatchNorm più lo shortcut. Quando cambiano risoluzione o canali,
-# l'option A dimezza la feature map (x[:, :, ::2, ::2]) e aggiunge canali a zero, senza parametri da allenare.
+# l'option A dimezza la feature map (x[:, :, ::2, ::2]) (fa subsampling) e aggiunge zero padding, senza parametri trainable.
 class BasicBlock(nn.Module):
     expansion = 1
 
@@ -49,6 +50,7 @@ class BasicBlock(nn.Module):
         self.bn2 = nn.BatchNorm2d(planes)
 
         self.shortcut = nn.Sequential()
+        # Cambio dimensione
         if stride != 1 or in_planes != planes:
             if option == 'A':
                 """
@@ -71,11 +73,11 @@ class BasicBlock(nn.Module):
 # ---- Fine del codice copiato ----
 
 
-# Exit head intermedia (pooled head di Kubaty et al. 2025): porta la feature map a 4x4 con un mix apprendibile
+# Exit head intermedia (pooled head di Kubaty): porta la feature map a 4x4 con un mix apprendibile
 # di max e average pooling, poi la classifica con un layer lineare.
 class PooledHead(nn.Module):
 
-    # Crea alpha, i due pooling, il classificatore e il layer confidence (non usato).
+    # Crea alpha, i due pooling, il classifier e il layer confidence (non usato).
     def __init__(self, channels, size, num_classes):
         super().__init__()
         # alpha non è vincolato in [0, 1], come nel design originale della pooled head.
@@ -100,7 +102,7 @@ class PooledHead(nn.Module):
 
 
 # ResNet-20 CIFAR con 9 blocchi residui: dopo i blocchi 1..8 c'è una PooledHead (exit 1..8),
-# dopo il blocco 9 ci sono average pooling e fc, cioè exit 9 (il classificatore originale).
+# dopo il blocco 9 ci sono average pooling e fc, cioè exit 9 (il classifier originale).
 class MultiExitResNet20(nn.Module):
 
     # Costruisce stem, i 3 stage da 3 blocchi (16, 32 e 64 canali), fc e le 8 exit head.
@@ -113,7 +115,7 @@ class MultiExitResNet20(nn.Module):
         self.layer3 = nn.ModuleList([BasicBlock(32, 64, stride=2), BasicBlock(64, 64), BasicBlock(64, 64)])
         self.fc = nn.Linear(64, num_classes)
         # Kaiming normal sul backbone, come nel codice originale; le head, create dopo,
-        # restano con l'inizializzazione di default di PyTorch.
+        # restano con l'initialization di default di PyTorch.
         self.apply(_weights_init)
 
         # (canali, lato della feature map) dopo i blocchi 1..8: 32x32 nel primo stage, 16x16 nel secondo, 8x8 nel terzo.
@@ -156,15 +158,15 @@ class MultiExitResNet20(nn.Module):
     def backbone_modules(self):
         return [self.conv1, self.bn1, self.layer1, self.layer2, self.layer3, self.fc]
 
-    # Parametri del backbone (allenati nella fase "backbone").
+    # Parametri del backbone (trained nella fase "backbone").
     def backbone_parameters(self):
         return [parameter for module in self.backbone_modules() for parameter in module.parameters()]
 
-    # Parametri delle 8 head intermedie (allenati nella fase "heads").
+    # Parametri delle 8 head intermedie (trained nella fase "heads").
     def head_parameters(self):
         return list(self.heads.parameters())
 
-    # Congela il backbone: niente gradienti sui suoi pesi e BatchNorm del backbone sempre in eval.
+    # Freeze del backbone: niente gradient sui suoi weight e BatchNorm del backbone sempre in eval.
     def freeze_backbone(self):
         self.backbone_frozen = True
         for parameter in self.backbone_parameters():
@@ -172,11 +174,11 @@ class MultiExitResNet20(nn.Module):
         # Richiama train con la modalità attuale per mettere subito in eval i moduli del backbone.
         self.train(self.training)
 
-    # Override di nn.Module.train: con il backbone congelato tiene i suoi moduli in eval anche dopo model.train().
+    # Override di nn.Module.train: con il backbone frozen tiene i suoi moduli in eval anche dopo model.train().
     def train(self, mode=True):
         super().train(mode)
         # Senza questo override, model.train() rimetterebbe in training le BatchNorm del backbone e il forward
-        # aggiornerebbe running_mean e running_var anche con i pesi congelati.
+        # aggiornerebbe running_mean e running_var anche con i weight frozen.
         if self.backbone_frozen:
             for module in self.backbone_modules():
                 module.eval()
@@ -222,7 +224,7 @@ def exit_costs(model):
     return costs, full_cost
 
 
-# Sceglie il device disponibile
+# Sceglie il device disponibile, in quest'ordine: GPU CUDA, GPU Apple (MPS), CPU.
 def default_device():
     if torch.cuda.is_available():
         return "cuda"

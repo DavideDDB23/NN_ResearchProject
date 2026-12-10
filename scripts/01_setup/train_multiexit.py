@@ -1,80 +1,63 @@
-"""Train one multi-exit ResNet-20 model for a single `(dataset, regime, seed)` run."""
+"""Training delle 24 ResNet-20 multi-exit: 2 dataset x 4 training regime x 3 seed.
+
+Ogni run salva `model.pt` e `log.csv` in `outputs/cifar/<dataset>/<regime>/seed<seed>`. `disjoint` e `mixed` partono
+dallo stesso backbone di fase 1, allenato una sola volta per dataset e seed in `outputs/cifar/<dataset>/backbone`.
+I run che hanno già `model.pt` vengono saltati, così lo script interrotto riparte da dove era arrivato.
+"""
 
 import argparse
-import json
 import os
-import subprocess
 
 import torch
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader
 
+from eesavings.analysis import CIFAR_DIR, DATASETS, REGIMES, SEEDS, run_dir
 from eesavings.data import NUM_CLASSES, cifar_datasets
 from eesavings.models import MultiExitResNet20, default_device
-from eesavings.train import REGIMES, train_backbone, train_regime
+from eesavings.train import train_regime
+
+# Epoch per fase (ogni regime ne fa 2 * EPOCHS in totale) e batch size del training.
+EPOCHS = 160
+BATCH_SIZE = 128
 
 
-def git_commit():
-    try:
-        result = subprocess.run(["git", "describe", "--always", "--dirty", "--abbrev=40"],
-                                cwd=os.path.dirname(os.path.abspath(__file__)), capture_output=True, text=True)
-    except OSError:
-        return "unknown"
-    return result.stdout.strip() if result.returncode == 0 else "unknown"
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--dataset", choices=["cifar10", "cifar100"], required=True)
-    parser.add_argument("--regime", choices=REGIMES + ["backbone"], required=True)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--epochs", type=int, default=160)
-    parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--data-dir", default="data")
-    parser.add_argument("--out-dir", default="outputs/cifar")
-    parser.add_argument("--device", default=default_device())
-    parser.add_argument("--limit", type=int, default=None)
-    args = parser.parse_args()
-
-    backbone_dir = os.path.join(args.out_dir, args.dataset, "backbone", f"seed{args.seed}")
-    run_dir = backbone_dir if args.regime == "backbone" else os.path.join(
-        args.out_dir, args.dataset, args.regime, f"seed{args.seed}")
-
-    train_set, val_set, _ = cifar_datasets(args.dataset, args.data_dir)
-    if args.limit is not None:
-        train_set = Subset(train_set, range(args.limit))
-        val_set = Subset(val_set, range(min(args.limit, len(val_set))))
-
-    torch.manual_seed(args.seed)
-    if args.device == "cuda":
+# Prepara dati e DataLoader di un run (dataset, regime, seed) e lancia il training del regime.
+def train_one(dataset, regime, seed, device, workers):
+    # Training (45.000 immagini, con augmentation) e validation (5.000); il test set non serve qui.
+    train_set, val_set, _ = cifar_datasets(dataset)
+    # Seed globale: fissa l'initialization dei weight del model creato da make_model.
+    torch.manual_seed(seed)
+    if device == "cuda":
+        # Su GPU cudnn sceglie l'algoritmo di convoluzione più veloce per le shape usate.
         torch.backends.cudnn.benchmark = True
-    generator = torch.Generator().manual_seed(args.seed)
-    loader_args = dict(num_workers=args.workers, persistent_workers=args.workers > 0,
-                       pin_memory=args.device == "cuda")
-    train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, generator=generator, **loader_args)
+    # Generator dedicato allo shuffle del train_loader; train_phase lo ri-semina all'inizio di ogni fase.
+    generator = torch.Generator().manual_seed(seed)
+    loader_args = dict(num_workers=workers, persistent_workers=workers > 0, pin_memory=device == "cuda")
+    train_loader = DataLoader(train_set, batch_size=BATCH_SIZE, shuffle=True, generator=generator, **loader_args)
     val_loader = DataLoader(val_set, batch_size=500, shuffle=False, **loader_args)
 
+    # Crea una MultiExitResNet20 nuova con il numero di classi del dataset.
     def make_model():
-        return MultiExitResNet20(NUM_CLASSES[args.dataset])
+        return MultiExitResNet20(NUM_CLASSES[dataset])
 
-    # Record environment metadata before training; skip directories that already hold a finished checkpoint.
-    info = dict(vars(args), git_commit=git_commit(), torch=torch.__version__, cuda=torch.version.cuda,
-                gpu=torch.cuda.get_device_name() if args.device == "cuda" else args.device)
-    dirs = [(run_dir, args.regime)]
-    if args.regime in ("disjoint", "mixed"):
-        dirs.append((backbone_dir, "backbone"))
-    for target_dir, regime in dirs:
-        if not os.path.exists(os.path.join(target_dir, "model.pt")):
-            os.makedirs(target_dir, exist_ok=True)
-            with open(os.path.join(target_dir, "args.json"), "w") as f:
-                json.dump(dict(info, regime=regime), f, indent=2)
+    # Backbone di fase 1 di disjoint e mixed: train_regime lo allena se manca, altrimenti lo riusa.
+    backbone_dir = os.path.join(CIFAR_DIR, dataset, "backbone", f"seed{seed}")
+    train_regime(make_model, regime, train_loader, val_loader, EPOCHS, device, run_dir(dataset, regime, seed),
+                 backbone_dir, seed=seed)
 
-    if args.regime == "backbone":
-        train_backbone(make_model, train_loader, val_loader, args.epochs, args.device, backbone_dir, seed=args.seed)
-    else:
-        train_regime(make_model, args.regime, train_loader, val_loader, args.epochs, args.device, run_dir,
-                     backbone_dir, seed=args.seed)
-    print("saved in", run_dir)
+
+# Allena in sequenza tutti i run che non hanno ancora un checkpoint.
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--device", default=default_device())
+    parser.add_argument("--workers", type=int, default=4)
+    args = parser.parse_args()
+    for dataset in DATASETS:
+        for seed in SEEDS:
+            for regime in REGIMES:
+                if not os.path.exists(os.path.join(run_dir(dataset, regime, seed), "model.pt")):
+                    train_one(dataset, regime, seed, args.device, args.workers)
+                    print("trained", dataset, regime, seed, flush=True)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,10 @@
+{
+  "cifar10": {
+    "guard_kappa": 0.08,
+    "start_kappa": 0.08
+  },
+  "cifar100": {
+    "guard_kappa": 0.12,
+    "start_kappa": 0.1
+  }
+}

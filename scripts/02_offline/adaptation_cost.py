@@ -1,108 +1,70 @@
-"""Estimate offline compute cost and payback horizon of head adaptation (`M8b`) at severity 3.
+"""Stima il costo di calcolo offline di `head_adaptation` a severity 3 e dopo quanti input si ripaga.
 
-Measures L-BFGS closure MACs on three `joint` seed-0 domains and compares them
-against mean `M8b - M2` savings across all seed-0 regimes on splits 0..2.
+Misura i MAC delle chiamate della closure di L-BFGS su tre domain delle quattro network con seed 0 (una per regime)
+e li confronta con il guadagno medio di savings `head_adaptation - recalibrated_threshold` sulle stesse network,
+negli split 0..2. Legge `results/offline.csv.gz` e scrive `results/payback.csv`.
 """
 
-import argparse
 import os
-import time
 
 import numpy as np
 import pandas as pd
 import torch
-import torch.nn.functional as F
 
-from eesavings.adaptation import L2_GRID, fit_head, head_weights, split_by_exit
-from eesavings.analysis import load_logits, make_splits, run_dir
+from eesavings.adaptation import N_FIT, adapt_heads, head_weights
+from eesavings.analysis import N_ADAPT, REGIMES, load_logits, macs_of, make_splits, run_dir
 from eesavings.models import FEATURE_DIMS
-from eesavings.savings import RESNET20_EXIT_MACS, RESNET20_FULL_MACS
 
+# Tre domain a severity 3 su cui misurare il costo del fit.
 DOMAINS = [("frost", 3), ("gaussian_noise", 3), ("jpeg_compression", 3)]
-N_ADAPT, N_HEADS_ROWS = 4000, 3000
 
 
-def domain_cost(dataset, regime, corruption, severity):
-    """Count L-BFGS closure evaluations across 8 heads and `L2_GRID` and convert to plain-backbone MACs."""
+# Conta le chiamate della closure di L-BFGS dell'adaptation delle head (8 head x tutti i valori di L2_GRID, come in
+# run_offline.py nello split 0) e le converte in forward equivalenti della ResNet-20 plain.
+def fit_forwards(dataset, regime, corruption, severity):
     network_dir = run_dir(dataset, regime, 0)
-    rows = make_splits(1)[0][0][:N_HEADS_ROWS]
+    # Le 4.000 righe di adaptation dello split 0 di run_offline.py: make_splits(1)[0] è (adapt, cal, eval).
+    adapt_rows = make_splits(1)[0][0]
     logits = load_logits(dataset, regime, 0, corruption, severity)
     features_path = os.path.join(network_dir, "preds", "cifar_c", f"{corruption}_features.npy")
+    # Feature della sola severity richiesta, (10000, 4352).
     features = np.asarray(np.load(features_path, mmap_mode="r")[severity - 1])
-    weights, biases = head_weights(
-        torch.load(os.path.join(network_dir, "model.pt"), map_location="cpu", weights_only=True)
-    )
-    teacher = F.softmax(torch.as_tensor(logits[rows, -1], dtype=torch.float32), dim=1)
-    start = time.time()
-    evaluations = []
-    for block_features, source_weight, source_bias in zip(split_by_exit(features[rows]), weights, biases):
-        block_tensor = torch.as_tensor(block_features)
-        for l2 in L2_GRID:
-            _, _, count = fit_head(block_tensor, teacher, source_weight, source_bias, l2)
-            evaluations.append(count)
-    dims = np.repeat(FEATURE_DIMS, len(L2_GRID))
-    # Count linear forward plus weight-gradient backward MACs; omits held-out L2 checks and softmax/KL ops.
-    macs = sum(count * 2 * len(rows) * dim * logits.shape[2] for count, dim in zip(evaluations, dims))
-    return {
-        "dataset": dataset,
-        "regime": regime,
-        "corruption": corruption,
-        "severity": severity,
-        "evals_total": sum(evaluations),
-        "macs": macs,
-        "train_full_forwards": macs / RESNET20_FULL_MACS[dataset],
-        "seconds": time.time() - start,
-    }
+    weights, biases = head_weights(network_dir)
+    _, evaluations = adapt_heads(features, logits, adapt_rows[:N_FIT], adapt_rows[N_FIT:], weights, biases)
+    # Conta i MAC del layer lineare in forward e del gradient dei weight in backward (factor 2) sulle righe di fit;
+    # esclude i controlli di l2 sul holdout e le operazioni di softmax e KL.
+    macs = sum(count * 2 * N_FIT * dim * logits.shape[2] for count, dim in zip(evaluations, FEATURE_DIMS))
+    return macs / macs_of(dataset)[1]
 
 
+# Per ogni dataset calcola il costo medio del fit sui tre domain delle quattro network con seed 0 e dopo quanti input
+# il guadagno di savings di head_adaptation su recalibrated_threshold ripaga il costo totale dell'adaptation.
+# Salva payback.csv.
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--results", default="outputs/offline/results.csv")
-    parser.add_argument("--out-dir", default="outputs/offline")
-    args = parser.parse_args()
-    os.makedirs(args.out_dir, exist_ok=True)
     torch.set_num_threads(1)
-
-    results = pd.read_csv(args.results, dtype={"l2": str})
-    # Pair M2 and M8b on the common seed-0 splits (0..2) at severity 3.
+    results = pd.read_csv("results/offline.csv.gz")
+    # recalibrated_threshold e head_adaptation si confrontano sugli split comuni del seed 0 (0..2) a severity 3.
     seed0_sev3 = results[(results.seed == 0) & results.split.isin([0, 1, 2]) & (results.severity == 3)]
-    costs = []
-    paybacks = []
+    rows = []
     for dataset in ["cifar10", "cifar100"]:
-        for corruption, severity in DOMAINS:
-            cost_row = domain_cost(dataset, "joint", corruption, severity)
-            costs.append(cost_row)
-            print(f"{dataset} {corruption} sev {severity}: {cost_row['evals_total']} evals, "
-                  f"{cost_row['train_full_forwards']:,.0f} full forwards ({cost_row['seconds']:.1f}s)")
-        dataset_costs = [entry["train_full_forwards"] for entry in costs if entry["dataset"] == dataset]
-        train_forwards = float(np.mean(dataset_costs))
+        fit_cost = float(np.mean([fit_forwards(dataset, regime, corruption, severity)
+                                  for regime in REGIMES for corruption, severity in DOMAINS]))
+        # Guadagno di savings per input di head_adaptation rispetto a recalibrated_threshold, in frazioni di una
+        # forward completa.
         subset = seed0_sev3[seed0_sev3.dataset == dataset]
-        savings_m2 = float(subset[subset.method == "M2"].savings.mean())
-        savings_m8b = float(subset[subset.method == "M8b"].savings.mean())
-        gain = savings_m8b - savings_m2
-        # Incremental adaptation cost counts only the extra MACs beyond M2 needed to reach exit 9 on 4,000 inputs.
-        exit9_fraction = RESNET20_EXIT_MACS[dataset][-1] / RESNET20_FULL_MACS[dataset]
-        incremental_adapt = N_ADAPT * (exit9_fraction - (1.0 - savings_m2))
-        full_adapt = N_ADAPT * exit9_fraction
-        row = {
-            "dataset": dataset,
-            "severity": 3,
-            "M2": savings_m2,
-            "M8b": savings_m8b,
-            "gain": gain,
-            "train_full_forwards": train_forwards,
-            "adapt_incremental": incremental_adapt,
-            "adapt_full": full_adapt,
-            "payback_incremental": (incremental_adapt + train_forwards) / gain,
-            "payback_full": (full_adapt + train_forwards) / gain,
-        }
-        paybacks.append(row)
-        print(f"-> {dataset} sev 3: train {train_forwards:,.0f} fwds + {incremental_adapt:,.0f} inc adapt fwds, "
-              f"gain {gain:.4f} -> payback {row['payback_incremental']:,.0f} inputs (incremental) / "
-              f"{row['payback_full']:,.0f} (full)")
-
-    pd.DataFrame(costs).to_csv(os.path.join(args.out_dir, "adaptation_cost.csv"), index=False)
-    pd.DataFrame(paybacks).to_csv(os.path.join(args.out_dir, "adaptation_cost_payback.csv"), index=False)
+        savings_recalibrated = float(subset[subset.method == "recalibrated_threshold"].savings.mean())
+        savings_adapted = float(subset[subset.method == "head_adaptation"].savings.mean())
+        gain = savings_adapted - savings_recalibrated
+        # Le 4.000 righe di adaptation servono fino a exit 9; si contano solo i MAC in più rispetto a quelli che
+        # recalibrated_threshold spenderebbe comunque su quelle righe.
+        costs, full_cost = macs_of(dataset)
+        adapt_forwards = N_ADAPT * (costs[-1] / full_cost - (1.0 - savings_recalibrated))
+        # Payback: numero di input dopo cui il guadagno per input copre il costo totale (fit + adaptation).
+        row = {"dataset": dataset, "severity": 3, "recalibrated_threshold": savings_recalibrated,
+               "head_adaptation": savings_adapted, "gain": gain, "fit_forwards": fit_cost,
+               "adapt_forwards": adapt_forwards, "payback_inputs": (adapt_forwards + fit_cost) / gain}
+        rows.append(row)
+    pd.DataFrame(rows).to_csv("results/payback.csv", index=False)
 
 
 if __name__ == "__main__":

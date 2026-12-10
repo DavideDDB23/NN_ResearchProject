@@ -1,22 +1,17 @@
-"""Fornisce split offline, caricamento dei logits salvati e selezione vettorizzata WSR-UCB.
+"""Fornisce split offline, caricamento dei logits salvati, costi in MAC e scelta della threshold con UCB-WSR.
 
 Gli esperimenti offline dividono le 10.000 immagini di test in 4.000 adaptation, 3.000
 calibration e 3.000 evaluation; gli stream online usano invece `online.disjoint_pools`.
 """
 
+import functools
 import os
 
 import numpy as np
 
-from eesavings.data import N_TEST
-from eesavings.fys import losses_and_exits
-from eesavings.savings import (
-    RESNET20_EXIT_MACS,
-    RESNET20_FULL_MACS,
-    cost_fractions,
-    exit_distribution,
-    savings_from_exits,
-)
+from eesavings.data import N_TEST, NUM_CLASSES
+from eesavings.fys import compute_exits, conf_measures, ucb_lam
+from eesavings.models import MultiExitResNet20, exit_costs
 
 # Cartella con checkpoint e logits esportati delle network CIFAR.
 CIFAR_DIR = "outputs/cifar"
@@ -25,26 +20,28 @@ DATASETS = ["cifar10", "cifar100"]
 REGIMES = ["joint", "disjoint", "mixed", "joint_sd"]
 SEEDS = [0, 1, 2]
 
-# Griglia decrescente di 201 threshold da 1.0 (nessun early exit) a 0.0, più fitta vicino a 1.0.
+# Risk target della consistency (EPS) e level del bound WSR (DELTA), uguali in tutto il progetto.
+EPS, DELTA = 0.05, 0.1
+# Grid decrescente di 201 threshold da 1.0 (nessun early exit) a 0.0, più fitta vicino a 1.0.
 LAMBDAS = np.concatenate([[1.0], 1 - np.logspace(-4, 0, 200)])
-# Dimensioni degli split offline sulle 10.000 immagini di test (online.py usa invece 4.000 cal / 3.000 adapt / 3.000 eval).
+# Dimensioni degli split offline sulle 10.000 immagini di test (le restanti 3.000 sono di evaluation).
 N_ADAPT = 4000
 N_CAL = 3000
 
 
 # Restituisce il path della cartella di una specifica network (dataset, regime, seed).
-def run_dir(dataset, regime, seed, cifar_dir=CIFAR_DIR):
-    return os.path.join(cifar_dir, dataset, regime, f"seed{seed}")
+def run_dir(dataset, regime, seed):
+    return os.path.join(CIFAR_DIR, dataset, regime, f"seed{seed}")
 
 
-# Restituisce la lista di tutte le 24 combinazioni (dataset, regime, seed) addestrate.
+# Restituisce la lista dei 24 trained run, uno per combinazione (dataset, regime, seed).
 def all_runs():
     return [(dataset, regime, seed) for dataset in DATASETS for regime in REGIMES for seed in SEEDS]
 
 
-# Carica i logits float32 con shape (10000, 9, C) del test pulito oppure di una coppia (corruzione, severity).
-def load_logits(dataset, regime, seed, corruption=None, severity=None, cifar_dir=CIFAR_DIR):
-    preds_dir = os.path.join(run_dir(dataset, regime, seed, cifar_dir), "preds")
+# Carica i logits float32 con shape (10000, 9, C) del test clean oppure di una coppia (corruption, severity).
+def load_logits(dataset, regime, seed, corruption=None, severity=None):
+    preds_dir = os.path.join(run_dir(dataset, regime, seed), "preds")
     if corruption is None:
         return np.load(os.path.join(preds_dir, "test_logits.npy"))
     # mmap_mode="r" legge dal disco solo la slice della severity richiesta senza caricare tutte e 5 le severity.
@@ -53,77 +50,64 @@ def load_logits(dataset, regime, seed, corruption=None, severity=None, cifar_dir
 
 
 # Carica le 10.000 label di test salvate insieme ai logits di una network.
-def load_labels(dataset, regime, seed, cifar_dir=CIFAR_DIR):
-    return np.load(os.path.join(run_dir(dataset, regime, seed, cifar_dir), "preds", "test_labels.npy"))
+def load_labels(dataset, regime, seed):
+    return np.load(os.path.join(run_dir(dataset, regime, seed), "preds", "test_labels.npy"))
 
 
-# Restituisce i costi cumulativi in MAC degli exit 1..9 normalizzati rispetto alla ResNet-20 plain.
+# MAC cumulativi per uscire a ogni exit 1..9 e MAC della ResNet-20 plain senza head intermedie, contati con
+# models.exit_costs su una network nuova (i MAC non dipendono dai weight). Il conto si fa una volta per dataset.
+@functools.lru_cache(maxsize=None)
+def macs_of(dataset):
+    costs, full_cost = exit_costs(MultiExitResNet20(NUM_CLASSES[dataset]))
+    return np.asarray(costs, dtype=float), full_cost
+
+
+# Costo di ogni exit 1..9 come frazione della ResNet-20 plain: savings = 1 - costo medio.
 def fractions_of(dataset):
-    return cost_fractions(RESNET20_EXIT_MACS[dataset], RESNET20_FULL_MACS[dataset])
+    costs, full_cost = macs_of(dataset)
+    return costs / full_cost
 
 
 # Genera n_trials split deterministici (adapt, cal, eval) condivisi da tutte le network (seed fisso).
-def make_splits(n_trials, n=N_TEST, n_adapt=N_ADAPT, n_cal=N_CAL, seed=0):
+def make_splits(n_trials, seed=0):
     rng = np.random.default_rng(seed)
     splits = []
     for _ in range(n_trials):
-        # Nuova permutazione per ogni trial: le prime n_adapt posizioni sono adaptation, le n_cal successive
+        # Nuova permutazione per ogni trial: le prime N_ADAPT posizioni sono adaptation, le N_CAL successive
         # calibration e il resto (3.000) evaluation.
-        order = rng.permutation(n)
-        splits.append((order[:n_adapt], order[n_adapt:n_adapt + n_cal], order[n_adapt + n_cal:]))
+        order = rng.permutation(N_TEST)
+        splits.append((order[:N_ADAPT], order[N_ADAPT:N_ADAPT + N_CAL], order[N_ADAPT + N_CAL:]))
     return splits
 
 
-# Calcola in modo vettorizzato gli exit 1-based con shape (K, N) scelti su tutte le K=201 threshold di LAMBDAS.
-def exits_all_lambdas(confidences):
-    # Il massimo cumulativo sugli exit 1..8 resta <= soglia finché l'input non esce; contarli + 1 dà il primo exit > soglia.
-    running_max = np.maximum.accumulate(confidences[:, :-1], axis=1)
-    return (running_max[None, :, :] <= LAMBDAS[:, None, None]).sum(axis=2) + 1
+# Restituisce le matrici (K, N) di consistency loss binaria e exit 1-based su tutta la grid LAMBDAS.
+# Senza confidences usa la max softmax di ogni exit (fys.conf_measures); controller_cost_aware passa i propri score.
+# È il calcolo di img_cls_main di Fast yet Safe con risk_type "prediction-consistency", che però legge i logits
+# da file e non accetta altri score.
+def consistency_losses(logits, confidences=None):
+    if confidences is None:
+        confidences = conf_measures(logits)
+    # Exit scelto da fys.compute_exits per ogni threshold: (K, N), 1-based.
+    exits = np.stack([compute_exits(confidences, threshold) for threshold in LAMBDAS])
+    # Classe predetta all'exit scelto, (K, N): la loss vale 1 dove differisce da quella di exit 9.
+    predictions = logits.argmax(axis=2)
+    chosen = predictions[np.arange(len(logits)), exits - 1]
+    return (chosen != predictions[:, -1]).astype(np.float32), exits
 
 
-# Restituisce le matrici (K, N) di consistency loss binaria e exit 1-based su tutta la griglia LAMBDAS.
-def consistency_losses(logits, confidences):
-    # La consistency loss confronta ogni exit solo con exit 9, quindi bastano label fittizie tutte a zero.
-    return losses_and_exits(logits, np.zeros(len(logits), dtype=int), LAMBDAS, "prediction-consistency",
-                            conf=confidences)
+# Restituisce l'indice in LAMBDAS della threshold più bassa certificata con fys.ucb_lam, la procedura di Fast yet Safe:
+# UCB-WSR su ogni threshold, poi fixed-sequence testing. Le threshold si testano da 1.0 (la più sicura) verso il basso
+# e ci si ferma al primo fallimento, così si possono testare tutte le 201 threshold senza dividere delta.
+def ucb_index(cal_losses):
+    # Con loss float32 ucb_wsr arriva a log(0) = -inf in un estremo dell'intervallo: il bound resta corretto,
+    # quindi l'avviso di numpy si ignora.
+    with np.errstate(divide="ignore"):
+        return ucb_lam(cal_losses, EPS, DELTA)
 
 
-# Calcola in modo vettorizzato il log-capital di scommessa WSR a livello mu per ogni riga (threshold) di losses.
-# Equivale a _Kn(mu) in fys.ucb_wsr per loss in [0, 1]: un valore > 0 a mu = eps certifica risk < eps.
-def wsr_log_capital(losses, mu, delta):
-    x = np.asarray(losses, dtype=np.float64)
-    n = x.shape[1]
-    t = np.arange(1, n + 1)
-    # Stesse formule di fys.ucb_wsr, ma con cumsum lungo axis=1: ogni riga di x, con shape (K, n), è una threshold.
-    # muhat e sigma2 sono media e varianza progressive, con i termini iniziali 0.5 e 0.25 dell'originale.
-    muhat = (np.cumsum(x, axis=1) + 0.5) / (1 + t)
-    sigma2 = (np.cumsum((x - muhat) ** 2, axis=1) + 0.25) / (1 + t)
-    # Sposta sigma2 di un passo avanti così la puntata nu_t usa solo gli esempi passati (proprietà di supermartingala).
-    sigma2 = np.concatenate([np.full((len(x), 1), 0.25), sigma2[:, :-1]], axis=1)
-    # nu è la puntata a ogni passo, limitata a 1 perché le loss sono in [0, 1] (B = 1 in fys.ucb_wsr).
-    nu = np.minimum(np.sqrt(2 * np.log(1 / delta) / n / sigma2), 1.0)
-    # Massimo del log-capital lungo gli n esempi, da (K, n) a (K,); sommare log(delta) rende il valore > 0
-    # esattamente quando il capitale supera 1/delta.
-    return np.max(np.cumsum(np.log(1 - nu * (x - mu)), axis=1), axis=1) + np.log(delta)
-
-
-
-# Restituisce l'indice della threshold più bassa in LAMBDAS certificata da WSR-UCB con fixed-sequence testing.
-# Si ferma subito prima della prima threshold della griglia che non supera il test a livello (eps, delta).
-def ucb_index_fast(cal_losses, eps, delta):
-    # Controllare direttamente log_capital > 0 equivale a trovare la radice UCB < eps perché _Kn è monotona.
-    fail = np.flatnonzero(~(wsr_log_capital(cal_losses, eps, delta) > 0))
-    # Se nessuna threshold fallisce, è certificata tutta la griglia e si prende l'ultima (la più bassa).
-    if len(fail) == 0:
-        return len(cal_losses) - 1
-    # Altrimenti la threshold subito prima del primo fallimento; se fallisce già la prima resta l'indice 0 (lambda = 1.0).
-    return max(0, int(fail[0]) - 1)
-
-
-# Misura threshold lambda, consistency risk, MAC savings e exit shares pi_1..pi_9 sulle righe indicate.
+# Threshold scelta, consistency risk e MAC savings alla threshold LAMBDAS[threshold_index], sulle righe indicate.
+# Il risk si media in float64: in float32 un risk pari a EPS (es. 150 / 3000) risulterebbe appena sopra EPS.
 def measure(losses, exits, threshold_index, rows, fractions):
-    risk = float(losses[threshold_index, rows].mean())
-    savings = float(savings_from_exits(exits[threshold_index, rows], fractions))
-    shares = exit_distribution(exits[threshold_index, rows], len(fractions))
-    return {"lambda": float(LAMBDAS[threshold_index]), "risk": risk, "savings": savings,
-            **{f"pi_{exit_index + 1}": float(share) for exit_index, share in enumerate(shares)}}
+    return {"lambda": float(LAMBDAS[threshold_index]),
+            "risk": float(losses[threshold_index, rows].mean(dtype=np.float64)),
+            "savings": float(1.0 - fractions[exits[threshold_index, rows] - 1].mean())}

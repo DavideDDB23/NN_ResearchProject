@@ -1,12 +1,10 @@
-"""Carica i dataset CIFAR-10, CIFAR-100, CIFAR-C e i logits ImageNet di Fast yet Safe.
+"""Carica i dataset CIFAR-10, CIFAR-100 e CIFAR-C.
 
 Ogni training CIFAR usa lo stesso split fisso 45.000/5.000 tra train e validation,
 così il validation non viene mai visto durante il training.
 """
 
 import os
-import pickle
-from typing import Tuple
 
 import numpy as np
 import torch
@@ -25,16 +23,13 @@ N_VAL = 5000
 N_TEST = 10000
 SPLIT_SEED = 0
 
-# Le 15 corruzioni standard di CIFAR-C + 4 corruzioni extra, tenute da parte come controllo esterno
-# (non vengono mai usate per scegliere gli hyperparameters).
+# Le 15 corruzioni standard di CIFAR-C.
 CORRUPTIONS = [
     "gaussian_noise", "shot_noise", "impulse_noise",
     "defocus_blur", "glass_blur", "motion_blur", "zoom_blur",
     "snow", "frost", "fog", "brightness",
     "contrast", "elastic_transform", "pixelate", "jpeg_compression",
 ]
-EXTRA_CORRUPTIONS = ["speckle_noise", "gaussian_blur", "spatter", "saturate"]
-ALL_CORRUPTIONS = CORRUPTIONS + EXTRA_CORRUPTIONS
 # Intensità della corruzione delle immagini: da 1 (leggera) a 5 (molto forte).
 SEVERITIES = [1, 2, 3, 4, 5]
 
@@ -51,7 +46,7 @@ def train_val_indices(n=N_TRAIN_FULL, n_val=N_VAL, seed=SPLIT_SEED):
     return np.sort(order[n_val:]), np.sort(order[:n_val])
 
 
-# Pipeline di training: data augmentation (ritaglio e specchio casuali), poi tensor normalizzato (3, 32, 32).
+# Pipeline di training: data augmentation (crop e flip), poi tensor normalizzato (3, 32, 32).
 def train_transform(dataset):
     return transforms.Compose([
         # Data augmentation: aggiunge 4 pixel di bordo, random crop di una finestra 32x32, poi flip con probabilità 50%.
@@ -93,7 +88,7 @@ def cifar_datasets(dataset, data_dir="data", download=True):
 
 
 # Restituisce le immagini originali come numeri interi 0-255 (uint8, shape (N, 32, 32, 3)) e le label del validation o test.
-# Non sono ancora normalizzate: lo fa to_tensor_batch.
+# Non sono ancora normalizzate, lo fa to_tensor_batch.
 def cifar_arrays(dataset, split, data_dir="data"):
     if split not in ("val", "test"):
         raise ValueError(f"split must be 'val' or 'test', got {split!r}")
@@ -112,7 +107,7 @@ def cifar_arrays(dataset, split, data_dir="data"):
 # Es. images[2] contiene le 10.000 immagini di severity 3.
 def load_cifar_c(dataset, corruption, data_dir="data"):
     folder = os.path.join(data_dir, CIFAR_C_FOLDER[dataset])
-    # mmap_mode="r": il file è grande (circa 150 MB) e viene letto dal disco solo nelle parti che servono, non tutto in RAM.
+    # mmap_mode="r": il file è grande, viene letto dal disco solo nelle parti che servono.
     images = np.load(os.path.join(folder, f"{corruption}.npy"), mmap_mode="r")
     labels = np.load(os.path.join(folder, "labels.npy"))
     # CIFAR-C salva le 5 severity una dopo l'altra in un unico array da 50.000 immagini (5 blocchi da 10.000).
@@ -130,19 +125,3 @@ def to_tensor_batch(images, dataset):
     std = torch.tensor(STD[dataset]).view(1, 3, 1, 1)
     return (pixels - mean) / std
 
-
-# Legge i logits pre-calcolati di Fast yet Safe (file .p) e le label, portando i logits da (n_exit, N, classi)
-# a shape (N, n_exit, classi) tramite transpose(1, 0, 2). Funzione copiata da metodj/RC-EENN e non modificata.
-def read_img_cls_data(path: str, model: str, dataset: str) -> Tuple[np.array, np.array]:
-    with open(f"{path}/{model}/{dataset}.p", "rb") as f:
-        data = pickle.load(f)
-
-    if len(data) == 2:
-        logits, targets = data
-    else:
-        logits, targets, _ = data
-
-    logits = np.transpose(logits, (1, 0, 2))
-    targets = targets.astype(int)
-
-    return logits, targets

@@ -1,26 +1,27 @@
-"""Summarize offline risk, retained savings, `M8b` recovery, payback, and oracle results."""
+"""Riassume i risultati offline: risk di `clean_threshold`, quota di savings clean che `recalibrated_threshold`
+mantiene, recupero di `head_adaptation`, payback, CIFAR-10.1 e controllo del certificate sul clean.
 
-import argparse
-import os
+Legge `results/offline.csv.gz`, `results/payback.csv` e `results/cifar101.csv` e stampa le tabelle senza scrivere file.
+"""
 
 import numpy as np
 import pandas as pd
 
-from eesavings.analysis import DATASETS
+from eesavings.analysis import DATASETS, DELTA, EPS
 
 
+# Confidence interval bootstrap al 95% per mean(cube) / mean(clean). cube contiene i savings di recalibrated_threshold
+# con shape (regimi, seed, corruption, split), clean quelli clean con shape (regimi, seed, split). I regimi restano
+# fissi, corruption e split resampled sono condivisi da tutte le network e il resampling dei seed avviene dentro ogni
+# regime.
 def hierarchical_bootstrap(cube, clean, rng, n_boot=50000):
-    """Return a 95% crossed bootstrap confidence interval for `mean(cube) / mean(clean)`.
-
-    Keeps regimes fixed, shares resampled corruptions and splits across all models,
-    and resamples seeds within each regime.
-    """
     n_regimes, n_seeds, n_corruptions, n_splits = cube.shape
+    # Sampling with replacement per ogni replica bootstrap.
     corruption_draws = rng.integers(0, n_corruptions, size=(n_boot, n_corruptions))
     split_draws = rng.integers(0, n_splits, size=(n_boot, n_splits))
     seed_draws = rng.integers(0, n_seeds, size=(n_boot, n_regimes, n_seeds))
 
-    # Process replicates in chunks to bound peak memory during einsum contractions.
+    # Le repliche si elaborano a blocchi, per limitare la memoria usata dalle einsum.
     ratios = np.empty(n_boot, dtype=np.float64)
     chunk_size = 5000
     regime_index = np.arange(n_regimes)[None, :, None]
@@ -30,12 +31,16 @@ def hierarchical_bootstrap(cube, clean, rng, n_boot=50000):
         split_batch = split_draws[start:end]
         corruption_batch = corruption_draws[start:end]
         seed_batch = seed_draws[start:end]
+        # Il sampling diventa un weight: ogni split (o corruption) pesa quante volte è stato estratto, diviso
+        # per il numero di draw. La weighted mean equivale alla media sul sample resampled.
         split_weights = np.zeros((batch_size, n_splits), dtype=np.float64)
         np.add.at(split_weights, (np.arange(batch_size)[:, None], split_batch), 1.0 / n_splits)
         corruption_weights = np.zeros((batch_size, n_corruptions), dtype=np.float64)
         np.add.at(corruption_weights, (np.arange(batch_size)[:, None], corruption_batch), 1.0 / n_corruptions)
+        # Media resampled di ogni network: numeratore e denominatore con shape (replica, regime, seed).
         numerator_per_network = np.einsum("rscp,bc,bp->brs", cube, corruption_weights, split_weights)
         denominator_per_network = np.einsum("rsp,bp->brs", clean, split_weights)
+        # Seed resampled dentro ogni regime: (replica, regime, seed estratto), poi somma su regimi e seed.
         batch_index = np.arange(batch_size)[:, None, None]
         numerator = numerator_per_network[batch_index, regime_index, seed_batch].sum(axis=(1, 2))
         denominator = denominator_per_network[batch_index, regime_index, seed_batch].sum(axis=(1, 2))
@@ -43,57 +48,48 @@ def hierarchical_bootstrap(cube, clean, rng, n_boot=50000):
     return np.percentile(ratios, [2.5, 97.5])
 
 
+# Per severity >= 3, quota del calo (clean - recalibrated_threshold) che head_adaptation recupera sugli stessi split,
+# per ogni network, corruption e severity. Esclude i casi con clean - recalibrated_threshold < min_drop, perché un
+# denominatore piccolo renderebbe il ratio instabile.
+# Per dataset e regime restituisce la mediana, la quota di casi che recupera almeno un quarto del calo e il numero
+# di seed in cui quella quota arriva almeno a metà dei casi (il criterion di successo di head_adaptation).
 def recovery_table(results, min_drop=0.01):
-    """Compute `M8b` recovery of `(clean - M2)` on matched splits for severities >= 3.
-
-    Excludes cases with `clean - M2 < min_drop` so tiny denominators do not distort ratios.
-    """
     run_keys = ["dataset", "regime", "seed", "split"]
-    # Restrict clean and M2 rows to splits where M8b was actually run.
-    matched = results.merge(results[results.method == "M8b"][run_keys].drop_duplicates(), on=run_keys)
+    # Tiene le righe clean e recalibrated_threshold solo degli split in cui head_adaptation è stato eseguito (0..2).
+    matched = results.merge(results[results.method == "head_adaptation"][run_keys].drop_duplicates(), on=run_keys)
+    # Savings clean medi di ogni network e savings medi di recalibrated_threshold e head_adaptation per
+    # (network, corruption, severity), con una colonna per metodo.
     clean_means = matched[matched.method == "clean"].groupby(["dataset", "regime", "seed"]).savings.mean()
-    paired = matched[matched.method.isin(["M2", "M8b"])].groupby(
+    paired = matched[matched.method.isin(["recalibrated_threshold", "head_adaptation"])].groupby(
         ["dataset", "regime", "seed", "corruption", "severity", "method"]
     ).savings.mean().unstack("method").reset_index()
     paired["clean"] = [
         clean_means[dataset, regime, seed]
         for dataset, regime, seed in zip(paired.dataset, paired.regime, paired.seed)
     ]
-    paired["drop"] = paired.clean - paired.M2
-    paired["recovery"] = np.where(paired["drop"] >= min_drop, (paired.M8b - paired.M2) / paired["drop"], np.nan)
-    severe = paired[(paired.severity >= 3) & paired.recovery.notna()]
-    rows = []
-    for (dataset, regime), group in severe.groupby(["dataset", "regime"]):
-        subgroups = [(str(seed), seed_group) for seed, seed_group in group.groupby("seed")]
-        if group.seed.nunique() > 1:
-            subgroups.append(("all", group))
-        for seed_label, seed_group in subgroups:
-            share = float((seed_group.recovery >= 0.25).mean())
-            rows.append({
-                "dataset": dataset,
-                "regime": regime,
-                "seed": seed_label,
-                "cases": len(seed_group),
-                "median_recovery": float(seed_group.recovery.median()),
-                "share_ge_quarter": share,
-                "passes": share >= 0.5,
-            })
-    return pd.DataFrame(rows)
+    paired["drop"] = paired.clean - paired.recalibrated_threshold
+    paired["recovery"] = np.where(paired["drop"] >= min_drop,
+                                  (paired.head_adaptation - paired.recalibrated_threshold) / paired["drop"], np.nan)
+    severe = paired[(paired.severity >= 3) & paired.recovery.notna()].assign(quarter=lambda d: d.recovery >= 0.25)
+    table = severe.groupby(["dataset", "regime"]).agg(median=("recovery", "median"), share_quarter=("quarter", "mean"))
+    share_by_seed = severe.groupby(["dataset", "regime", "seed"]).quarter.mean()
+    table["seeds_passing"] = (share_by_seed >= 0.5).groupby(["dataset", "regime"]).sum()
+    return table
 
 
+# Stampa le sei tabelle del summary offline.
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--results", default="outputs/offline/results.csv")
-    args = parser.parse_args()
-    results = pd.read_csv(args.results, dtype={"l2": str})
-    results = results[(results.score == "max_softmax") & np.isclose(results.eps, 0.05)]
+    results = pd.read_csv("results/offline.csv.gz")
 
-    print("1. M1 mean consistency risk by severity:")
-    print(results[results.method == "M1"].groupby(["dataset", "severity"]).risk.mean().unstack().round(3).to_string())
+    print("1. clean_threshold mean consistency risk by severity:")
+    clean_threshold_rows = results[results.method == "clean_threshold"]
+    print(clean_threshold_rows.groupby(["dataset", "severity"]).risk.mean().unstack().round(3).to_string())
 
-    print("\n2. M2 share of clean savings retained (95% hierarchical bootstrap CI):")
+    print("\n2. recalibrated_threshold share of clean savings retained (95% hierarchical bootstrap CI):")
     for dataset in DATASETS:
         subset = results[results.dataset == dataset]
+        # Savings clean con una colonna per split; dopo sort_index le righe sono ordinate per (regime, seed),
+        # quindi il reshape dà l'array (regimi, seed, split).
         clean_table = (
             subset[subset.method == "clean"]
             .set_index(["regime", "seed", "split"])
@@ -104,36 +100,46 @@ def main():
         n_seeds = clean_table.index.get_level_values("seed").nunique()
         n_splits = clean_table.shape[1]
         clean_array = clean_table.to_numpy().reshape(n_regimes, n_seeds, n_splits)
-        for severity in [1, 3, 5]:
-            m2 = subset[(subset.method == "M2") & (subset.severity == severity)]
-            n_corruptions = m2.corruption.nunique()
-            cube = m2.set_index(["regime", "seed", "corruption", "split"]).savings.unstack("split").sort_index()
+        for severity in [3, 5]:
+            # Savings di recalibrated_threshold come array (regimi, seed, corruption, split), con lo stesso ordinamento.
+            shifted = subset[(subset.method == "recalibrated_threshold") & (subset.severity == severity)]
+            n_corruptions = shifted.corruption.nunique()
+            cube = shifted.set_index(["regime", "seed", "corruption", "split"]).savings.unstack("split").sort_index()
             cube_array = cube.to_numpy().reshape(n_regimes, n_seeds, n_corruptions, n_splits)
-            share = (m2.groupby(["regime", "seed"]).savings.mean().mean()
-                     / subset[subset.method == "clean"].groupby(["regime", "seed"]).savings.mean().mean())
+            # Stima puntuale: media dei savings di recalibrated_threshold diviso media dei savings clean, entrambe
+            # sulle network.
+            recalibrated_savings = shifted.groupby(["regime", "seed"]).savings.mean().mean()
+            clean_savings = subset[subset.method == "clean"].groupby(["regime", "seed"]).savings.mean().mean()
+            share = recalibrated_savings / clean_savings
             low, high = hierarchical_bootstrap(cube_array, clean_array, np.random.default_rng(0))
-            print(f"   {dataset:8s} severity {severity}: {share:.3f} [{low:.3f}, {high:.3f}] "
-                  f"({share:.0%} [{low:.0%}, {high:.0%}])")
+            print(f"   {dataset:8s} severity {severity}: recalibrated_threshold {recalibrated_savings:.3f} / clean "
+                  f"{clean_savings:.3f} = {share:.3f} [{low:.3f}, {high:.3f}] ({share:.0%} [{low:.0%}, {high:.0%}])")
 
-    print("\n3. M8b recovery (severity >= 3, criterion: >= 25% of drop in >= 50% of cases):")
-    recovery = recovery_table(results)
-    print(recovery[recovery.seed == "all"].round(3).to_string(index=False))
-    print("\n   CIFAR-10 joint_sd by seed:")
-    print(recovery[(recovery.dataset == "cifar10") & (recovery.regime == "joint_sd")].round(3).to_string(index=False))
+    print("\n3. head_adaptation recovery of the clean - recalibrated_threshold savings drop (severity >= 3): median,")
+    print("   share of cases >= 0.25, seeds where that share is >= 0.5:")
+    print(recovery_table(results).round(3).to_string())
 
-    out_dir = os.path.dirname(args.results)
-    payback_path = os.path.join(out_dir, "adaptation_cost_payback.csv")
-    if os.path.exists(payback_path):
-        print("\n4. M8b payback at severity 3:")
-        payback = pd.read_csv(payback_path)[["dataset", "M2", "M8b", "gain", "payback_incremental"]]
-        print(payback.round(3).to_string(index=False))
+    print("\n4. head_adaptation payback at severity 3:")
+    payback = pd.read_csv("results/payback.csv")[["dataset", "recalibrated_threshold", "head_adaptation", "gain",
+                                                  "payback_inputs"]]
+    print(payback.round(3).to_string(index=False))
 
-    oracle_path = os.path.join(out_dir, "per_input_oracle.csv")
-    if os.path.exists(oracle_path):
-        oracle = pd.read_csv(oracle_path).groupby("dataset").oracle_savings.mean()
-        m2_sev3 = results[(results.method == "M2") & (results.severity == 3)].groupby("dataset").savings.mean()
-        print("\n5. Per-input oracle vs M2 savings at severity 3:")
-        print(pd.DataFrame({"per_input_oracle": oracle, "M2": m2_sev3}).round(3).to_string())
+    print("\n5. CIFAR-10.1 (natural shift, mean over the 12 CIFAR-10 networks):")
+    natural = pd.read_csv("results/cifar101.csv").mean(numeric_only=True)
+    print(f"   clean_threshold risk {natural.clean_threshold_risk:.3f}; recalibrated_threshold savings "
+          f"{natural.recalibrated_shifted:.3f} / clean {natural.recalibrated_clean:.3f} = "
+          f"{natural.recalibrated_shifted / natural.recalibrated_clean:.0%}; savings gained by the offline maps "
+          f"{natural.maps_gain:.3f}")
+
+    # Controllo del certificate sulle nostre reti: sul clean, quota delle prove (24 reti x 5 split) in cui il risk
+    # di evaluation alla threshold certificata supera EPS; con DELTA = 0.1 ci si aspetta al massimo circa il 10%.
+    clean = results[results.method == "clean"]
+    above = clean.risk > EPS
+    shares = above.groupby(clean.dataset).mean()
+    print(f"\n6. Certificate check on clean data (share of the 24 networks x 5 splits with risk above eps, "
+          f"delta = {DELTA}):")
+    print(f"   cifar10 {shares['cifar10']:.1%}, cifar100 {shares['cifar100']:.1%}, all {above.mean():.1%} of "
+          f"{len(above)} trials")
 
 
 if __name__ == "__main__":

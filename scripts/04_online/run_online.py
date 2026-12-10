@@ -1,7 +1,13 @@
-"""Simulate online early-exit streams and save window summaries, events, and block curves.
+"""Simula gli stream online di early exit e ne unisce i risultati nelle tabelle di `results/`.
 
-Every method inside one `(network, domain)` job runs on the exact same random
-stream sequence so comparisons stay paired.
+Due stream, ciascuno con i propri metodi:
+- `step` (Figura 5): 10.000 input clean e poi 30.000 shiftati, su tutte le 24 network, severity 3 e 5, 10 repetition;
+- `return` (Figura 6): 10.000 clean, 15.000 shiftati e di nuovo 15.000 clean, sulle network con seed 0, severity 3,
+  6 repetition.
+Dentro un job `(network, domain)` tutti i metodi girano sulla stessa identica sequenza casuale dello stream, così i
+confronti tra metodi sono appaiati. Ogni job salva in `outputs/online/<stream>` summary per window, partenze della fase
+di adaptation e curve; i job già calcolati si saltano. Alla fine le medie per caso finiscono in
+`results/online_<stream>.csv.gz` e le curve medie a severity 3 in `results/curves_<stream>.csv.gz`.
 """
 
 import argparse
@@ -13,258 +19,184 @@ from multiprocessing import Pool
 import numpy as np
 import pandas as pd
 
-from eesavings.analysis import DATASETS, REGIMES, SEEDS, fractions_of, load_labels, load_logits, run_dir
-from eesavings.data import CORRUPTIONS, EXTRA_CORRUPTIONS
-from eesavings.online import (AUDIT_RATE, GAMMA, N_POOL, Stream, disjoint_pools, fit_vector_scaling, simulate,
-                              ucb_lambda)
+from eesavings.analysis import all_runs, fractions_of, load_logits, run_dir
+from eesavings.data import CORRUPTIONS
+from eesavings.online import T_SWITCH, Stream, disjoint_pools, simulate, ucb_lambda
 from eesavings.scores import cost_aware_scores, fit_cost_aware
 
+# Configurazione dei due stream: cartella di output, segmenti [(domain, lunghezza)], network, severity, repetition,
+# metodi e window di evaluation [start, end) riportate nei summary.
+STREAMS = {
+    "step": {
+        "out": "outputs/online/step_shift",
+        "segments": lambda domain: [("clean", 10000), (domain, 30000)],
+        "runs": all_runs(),
+        "severities": [3, 5],
+        "reps": 10,
+        "methods": ["clean_threshold", "recalibrated_threshold", "controller", "controller_cost_aware",
+                    "controller_maps_oracle", "controller_maps_detector"],
+        "windows": {"pre": (5000, 10000), "post_all": (10000, 40000), "post_last_10k": (30000, 40000)},
+    },
+    "return": {
+        "out": "outputs/online/return_to_clean",
+        "segments": lambda domain: [("clean", 10000), (domain, 15000), ("clean", 15000)],
+        "runs": [run for run in all_runs() if run[2] == 0],
+        "severities": [3],
+        "reps": 6,
+        "methods": ["controller", "controller_maps_oracle", "controller_maps_detector"],
+        "windows": {"back_0_5k": (25000, 30000), "all": (0, 40000)},
+    },
+}
+# Ampiezza dei blocchi di input su cui si mediano le curve salvate.
 BLOCK = 100
-WORST_WINDOW = 1000
+# Seed della sequenza dello stream e dei lanci di moneta degli audit, uguali per tutti i metodi.
 STREAM_SEED, AUDIT_SEED = 0, 1
-CIFAR101_DIR = "outputs/reality_check/cifar101"
-DETECTORS = "outputs/online/detectors.json"
+# Entrambi gli stream iniziano con 10.000 input clean: una fase partita prima è un false alarm del detector.
+T_SHIFT = 10000
+DETECTORS = "results/detectors.json"
 
 
+# Nome del job usato nei file di output, per esempio "cifar10_joint_seed0_fog_3".
 def job_name(run, domain):
     dataset, regime, seed = run
     return f"{dataset}_{regime}_seed{seed}_{domain.replace(':', '_')}"
 
 
+# Carica, per ogni domain in names, i logits del pool dello stream (6.000 righe) e quelli di calibration
+# (4.000 righe), usando gli indici disgiunti di disjoint_pools. I domain CIFAR-C hanno nome "corruption:severity".
 def load_domains(dataset, regime, seed, names):
-    """Load disjoint calibration and stream-pool logits and labels for every domain in `names`."""
     calibration_rows, stream_rows = disjoint_pools()
-    labels = load_labels(dataset, regime, seed)
-    base = {"logits": {}, "labels": {}, "cal": {}}
+    base = {"logits": {}, "cal": {}}
     for name in names:
-        if name == "cifar101":
-            # CIFAR-10.1 has 2,000 images: reserve 1,000 for calibration and tile 1,000 to fill N_POOL.
-            logits = np.load(f"{CIFAR101_DIR}/{regime}_seed{seed}_logits.npy")
-            cifar101_labels = np.load(f"{CIFAR101_DIR}/labels.npy")
-            order = np.random.default_rng(0).permutation(len(logits))
-            calibration, pool = order[:len(order) // 2], order[len(order) // 2:]
-            pool_rows = np.tile(pool, int(np.ceil(N_POOL / len(pool))))[:N_POOL]
-            base["logits"][name] = logits[pool_rows]
-            base["labels"][name] = cifar101_labels[pool_rows]
-            base["cal"][name] = logits[calibration]
-            continue
         if name == "clean":
             logits = load_logits(dataset, regime, seed)
         else:
             corruption, severity = name.rsplit(":", 1)
             logits = load_logits(dataset, regime, seed, corruption, int(severity))
         base["logits"][name] = logits[stream_rows]
-        base["labels"][name] = labels[stream_rows]
         base["cal"][name] = logits[calibration_rows]
     return base
 
 
-def segments_of(args, domain):
-    """Return the `[(domain, length), ...]` segment schedule for the chosen stream type."""
-    if args.stream == "jump":
-        return [("clean", args.t0), (domain, args.t1)]
-    if args.stream == "return":
-        return [("clean", args.t0), (domain, args.t1), ("clean", args.t2)]
-    # Pick three corruptions spaced by 5 indices so mixed streams span distinct corruption families.
-    corruption, severity = domain.rsplit(":", 1)
-    first = CORRUPTIONS.index(corruption)
-    return [("clean", args.t0)] + [(f"{CORRUPTIONS[(first + step) % 15]}:{severity}", args.t1 // 3)
-                                   for step in (0, 5, 10)]
+# Dizionario che online.simulate riceve per il metodo e threshold iniziale; clean_lam è la threshold certificata sul
+# clean. clean_threshold: threshold clean fissa; recalibrated_threshold: threshold calibrated su ogni domain
+# (riferimento offline); controller: controller con audit; controller_cost_aware: controller con la regola
+# cost-aware; controller_maps_oracle: controller con adaptation che parte allo shift; controller_maps_detector:
+# adaptation che parte dal detector label-free, con il guard che la annulla quando il domain cambia di nuovo.
+def method_spec(method, base, segments, clean_lam, dataset, regime, seed, fractions):
+    if method == "clean_threshold":
+        return {"fixed": [clean_lam] * len(segments)}, clean_lam
+    if method == "recalibrated_threshold":
+        return {"fixed": [ucb_lambda(base["cal"][domain]) for domain, _ in segments]}, clean_lam
+    if method == "controller_cost_aware":
+        # La regola cost-aware si fitta sui logits di validation clean, così i pool di test restano intatti.
+        models = fit_cost_aware(np.load(os.path.join(run_dir(dataset, regime, seed), "preds", "val_logits.npy")))
+        scores = {name: cost_aware_scores(models, base["logits"][name], fractions) for name in base["logits"]}
+        clean_scores = cost_aware_scores(models, base["cal"]["clean"], fractions)
+        return {"scores": scores}, ucb_lambda(base["cal"]["clean"], scores=clean_scores)
+    if method == "controller_maps_oracle":
+        return {"adapt": "oracle"}, clean_lam
+    if method == "controller_maps_detector":
+        with open(DETECTORS) as f:
+            kappas = json.load(f)[dataset]
+        return {"adapt": "detector", "start_kappa": kappas["start_kappa"],
+                "guard_kappa": kappas["guard_kappa"]}, clean_lam
+    return {}, clean_lam
 
 
-def method_spec(method, references, segments, kappas):
-    """Build the configuration dictionary passed to `eesavings.online.simulate` for `method`."""
-    t_shift = segments[0][1]
-    adapt_at_shift = {"start": "oracle", "t_start": t_shift}
-    if method == "M1":
-        return {"fixed_thresholds": [references["lam1"]] * len(segments)}
-    if method == "M2":
-        return {"fixed_thresholds": [references["lam2"][domain] for domain, _ in segments]}
-    if method == "M4":
-        return {"controller": True}
-    if method == "M4h":
-        return {"controller": True, "score_tables": references["h_pool"], "lam_init": references["lam1h"]}
-    if method == "M8c":
-        domain = segments[1][0]
-        if references["maps8"][domain] is None:
-            raise ValueError(f"M8c needs >= 4,000 calibration rows for {domain}")
-        swap = {"t": t_shift, "maps": references["maps8"][domain], "lam": references["lam8"][domain]}
-        return {"controller": True, "swap": swap}
-    if method == "M7w":
-        return {"controller": True, "adapt": adapt_at_shift}
-    if method == "M7wg":
-        return {"controller": True, "adapt": adapt_at_shift, "guard": {"kappa": kappas["guard_kappa"]}}
-    if method == "M7wgd":
-        return {"controller": True, "adapt": {"start": "detector", "kappa": kappas["start_kappa"]},
-                "guard": {"kappa": kappas["guard_kappa"]}}
-    raise ValueError(f"Unknown method: {method}")
-
-
-def offline_references(base, names, need_m8c):
-    """Compute offline thresholds and optional offline vector-scaling maps from calibration pools."""
-    references = {"lam1": ucb_lambda(base["cal"]["clean"]), "lam2": {}, "lam8": {}, "maps8": {}}
-    for name in names:
-        calibration = base["cal"][name]
-        references["lam2"][name] = ucb_lambda(calibration)
-        if not need_m8c or name == "clean" or len(calibration) < 4000:
-            references["lam8"][name] = references["lam1"] if name == "clean" else None
-            references["maps8"][name] = None
-        else:
-            # Fit maps on 3,000 calibration rows and calibrate the threshold on the disjoint remaining 1,000.
-            scale, bias, _ = fit_vector_scaling(calibration[:3000])
-            references["lam8"][name] = ucb_lambda(calibration[3000:], scale, bias)
-            references["maps8"][name] = (scale, bias)
-    return references
-
-
-def windows_of(args, segments):
-    """Return named half-open `[start, end)` evaluation windows for the stream schedule."""
-    t0, t1 = args.t0, args.t1
-    end = t0 + t1 + (args.t2 if args.stream == "return" else 0)
-    windows = {"all": (0, end), "first_5k": (0, 5000),
-               "pre": (t0 - 5000, t0), "post_0_1k": (t0, t0 + 1000), "post_1k_5k": (t0 + 1000, t0 + 5000),
-               "post_5k_10k": (t0 + 5000, t0 + 10000), "post_10k_20k": (t0 + 10000, t0 + 20000),
-               "post_last_10k": (t0 + t1 - 10000, t0 + t1), "post_all": (t0, t0 + t1)}
-    if args.stream == "return":
-        windows["back_0_5k"] = (t0 + t1, t0 + t1 + 5000)
-        windows["back_all"] = (t0 + t1, t0 + t1 + args.t2)
-    if args.stream == "mixed":
-        start = t0
-        for segment_index, (_, length) in enumerate(segments[1:], 1):
-            windows[f"seg{segment_index}"] = (start, start + length)
-            start += length
-        windows["last_5k"] = (t0 + t1 - 5000, t0 + t1)
-    return windows
-
-
-def summarize_stream(out, windows, t_shift):
-    """Aggregate per-window metrics and worst moving post-shift risk for every stream repetition."""
-    rows = []
-    n_inputs = out["cost"].shape[1]
-    for rep in range(out["cost"].shape[0]):
-        for window, (start, end) in windows.items():
-            if start < 0 or end > n_inputs or start >= end:
-                continue
-            rows.append({"rep": rep, "window": window, "net": 1.0 - out["cost"][rep, start:end].mean(),
-                         "gross": out["gross"][rep, start:end].mean(), "risk": out["z"][rep, start:end].mean(),
-                         "acc": out["correct"][rep, start:end].mean(), "audit": out["audit"][rep, start:end].mean(),
-                         "lam": out["lam"][rep, start:end].mean(), "exit9": (out["exit"][rep, start:end] == 8).mean()})
-        disagree = out["z"][rep, t_shift:]
-        if len(disagree) >= WORST_WINDOW:
-            moving_risk = np.convolve(disagree, np.ones(WORST_WINDOW) / WORST_WINDOW, mode="valid")
-            rows.append({"rep": rep, "window": "worst_1k_post", "risk": moving_risk.max()})
-    return rows
-
-
-def block_curves(out):
-    """Average per-step stream arrays over repetitions and consecutive `BLOCK`-input bins."""
-    n_blocks = out["cost"].shape[1] // BLOCK
-    return {key: values[:, :n_blocks * BLOCK].reshape(values.shape[0], n_blocks, BLOCK).mean(axis=(0, 2))
-            for key, values in out.items()}
-
-
+# Esegue tutti i metodi dello stream su un job (network, domain) e salva summary, partenze della fase e curve.
 def one_job(job):
-    """Run all requested methods on one shared stream and save summaries, events, curves, and refs."""
-    (dataset, regime, seed), domain, args = job
+    (dataset, regime, seed), domain, stream_name = job
+    config = STREAMS[stream_name]
     start_time = time.time()
     fractions = fractions_of(dataset)
-    segments = segments_of(args, domain)
-    names = list(dict.fromkeys(name for name, _ in segments))
-    base = load_domains(dataset, regime, seed, names)
-    references = offline_references(base, names, need_m8c="M8c" in args.methods)
-    if "M4h" in args.methods:
-        # Fit the static exit rule on clean validation logits so test pools remain untouched.
-        val_logits = np.load(os.path.join(run_dir(dataset, regime, seed), "preds", "val_logits.npy"))
-        models = fit_cost_aware(val_logits)
-        references["h_pool"] = {name: cost_aware_scores(models, base["logits"][name], fractions) for name in names}
-        clean_scores = cost_aware_scores(models, base["cal"]["clean"], fractions)
-        references["lam1h"] = ucb_lambda(base["cal"]["clean"], scores=clean_scores)
-    kappas = None
-    if "M7wg" in args.methods or "M7wgd" in args.methods:
-        with open(args.detectors) as f:
-            kappas = json.load(f)[dataset]
-    stream = Stream(segments, args.reps, seed=STREAM_SEED)
-    t_shift = segments[0][1]
-    job_key = {"dataset": dataset, "regime": regime, "seed": seed, "domain": domain, "stream": args.stream}
+    segments = config["segments"](domain)
+    stream = Stream(segments, config["reps"], seed=STREAM_SEED)
+    base = load_domains(dataset, regime, seed, stream.names)
+    job_key = {"dataset": dataset, "regime": regime, "seed": seed, "domain": domain}
     job_id = job_name((dataset, regime, seed), domain)
-    summary, events = [], []
-
-    for method in args.methods:
-        spec = method_spec(method, references, segments, kappas)
-        threshold_init = spec.get("lam_init", references["lam1"])
-        # Reuse the same audit seed across methods so paired runs share identical audit coin flips.
-        out, method_events = simulate(stream, base, fractions, dataset, spec, threshold_init, seed=AUDIT_SEED)
-        for row in summarize_stream(out, windows_of(args, segments), t_shift):
-            summary.append({**job_key, "method": method, "gamma": GAMMA, "pi": AUDIT_RATE, **row})
-        events += [{**job_key, "method": method, **event} for event in method_events]
-        curve_path = os.path.join(args.out, "curves", f"{job_id}_{method}.npz")
+    clean_lam = ucb_lambda(base["cal"]["clean"])
+    summary, starts = [], []
+    for method in config["methods"]:
+        spec, threshold_init = method_spec(method, base, segments, clean_lam, dataset, regime, seed, fractions)
+        # Lo stesso seed di audit per tutti i metodi: i run appaiati hanno gli stessi lanci di moneta.
+        out, method_starts = simulate(stream, base, fractions, dataset, spec, threshold_init, seed=AUDIT_SEED)
+        # Per ogni repetition e window: net savings (1 - costo medio) e consistency risk medio.
+        for rep in range(config["reps"]):
+            for window, (start, end) in config["windows"].items():
+                summary.append({**job_key, "method": method, "rep": rep, "window": window,
+                                "net": 1.0 - out["cost"][rep, start:end].mean(),
+                                "risk": out["z"][rep, start:end].mean()})
+        starts += [{**job_key, "method": method, "rep": rep, "t": t} for rep, t in method_starts]
+        # Curve per blocchi di BLOCK input, mediate sulle repetition: (n_reps, n_inputs) -> (n_inputs // BLOCK,).
+        curve_path = os.path.join(config["out"], "curves", f"{job_id}_{method}.npz")
         os.makedirs(os.path.dirname(curve_path), exist_ok=True)
-        np.savez_compressed(curve_path, **block_curves(out))
+        np.savez_compressed(curve_path, **{key: values.reshape(values.shape[0], -1, BLOCK).mean(axis=(0, 2))
+                                           for key, values in out.items()})
 
-    for folder, rows in [("summary", summary), ("events", events)]:
-        path = os.path.join(args.out, folder, f"{job_id}.csv")
+    # Summary e partenze in CSV, con scrittura atomica (.tmp e poi rinomina). Le colonne delle partenze sono fisse
+    # perché un job può non avere partenze.
+    tables = [("summary", pd.DataFrame(summary)),
+              ("starts", pd.DataFrame(starts, columns=[*job_key, "method", "rep", "t"]))]
+    for folder, table in tables:
+        path = os.path.join(config["out"], folder, f"{job_id}.csv")
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        pd.DataFrame(rows).to_csv(path + ".tmp", index=False)
+        table.to_csv(path + ".tmp", index=False)
         os.replace(path + ".tmp", path)
-    references_row = {**job_key, "t_switch": stream.t_switch, "lam1": references["lam1"]}
-    for name, threshold in references["lam2"].items():
-        references_row[f"lam2_{name}"] = threshold
-    for name, threshold in references["lam8"].items():
-        references_row[f"lam8_{name}"] = threshold
-    if "lam1h" in references:
-        references_row["lam1h"] = references["lam1h"]
-    references_path = os.path.join(args.out, "refs", f"{job_id}.json")
-    os.makedirs(os.path.dirname(references_path), exist_ok=True)
-    with open(references_path, "w") as f:
-        json.dump(references_row, f)
     print(f"{job_id} done in {time.time() - start_time:.1f}s", flush=True)
     return job_id
 
 
+# Unisce i file per job di uno stream in due tabelle. online_<stream>: per caso (network, domain), metodo e window,
+# medie sulle repetition di net savings e risk, con il numero di fasi di adaptation partite (starts), di quelle
+# partite prima dello shift (early_starts) e di quelle partite dall'input T_SWITCH, che fittano su immagini del pool
+# di evaluation (late_starts). curves_<stream>: curve a blocchi di BLOCK input a severity 3, mediate per dataset e
+# metodo su network e corruption.
+def collect(stream_name, jobs):
+    config = STREAMS[stream_name]
+    names = [job_name(run, domain) for run, domain, _ in jobs]
+    summary = pd.concat([pd.read_csv(os.path.join(config["out"], "summary", f"{name}.csv")) for name in names])
+    starts = pd.concat([pd.read_csv(os.path.join(config["out"], "starts", f"{name}.csv")) for name in names])
+    case = ["dataset", "regime", "seed", "domain", "method"]
+    table = summary.groupby(case + ["window"], sort=False)[["net", "risk"]].mean().reset_index()
+    counts = starts.groupby(case).t.agg(starts="size", early_starts=lambda t: (t < T_SHIFT).sum(),
+                                        late_starts=lambda t: (t >= T_SWITCH).sum())
+    count_types = {"starts": int, "early_starts": int, "late_starts": int}
+    table = table.merge(counts.reset_index(), on=case, how="left").fillna(dict.fromkeys(count_types, 0))
+    table.astype(count_types).to_csv(f"results/online_{stream_name}.csv.gz", index=False)
+
+    curves = {}
+    for (run, domain, _), name in zip(jobs, names):
+        if domain.endswith(":3"):
+            for method in config["methods"]:
+                with np.load(os.path.join(config["out"], "curves", f"{name}_{method}.npz")) as data:
+                    curves.setdefault((run[0], method), []).append((1.0 - data["cost"], data["z"]))
+    rows = []
+    for (dataset, method), entries in curves.items():
+        # entries: coppie (net, risk) con shape (n_inputs // BLOCK,); la media sui job dà due curve.
+        net, risk = np.mean(entries, axis=0)
+        rows += [{"dataset": dataset, "method": method, "start": block * BLOCK, "net": net_value, "risk": risk_value}
+                 for block, (net_value, risk_value) in enumerate(zip(net, risk))]
+    pd.DataFrame(rows).to_csv(f"results/curves_{stream_name}.csv.gz", index=False)
+
+
+# Costruisce la lista dei job (network x domain) dello stream scelto, esegue in parallelo su --workers processi quelli
+# che non hanno ancora un summary (o tutti con --force) e poi unisce i risultati di tutti i job in results/.
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", required=True)
-    parser.add_argument("--stream", default="jump", choices=["jump", "return", "mixed"])
-    parser.add_argument("--methods", nargs="+", default=["M1", "M2", "M4", "M4h", "M7w", "M7wgd", "M8c"])
-    parser.add_argument("--datasets", nargs="+", default=DATASETS)
-    parser.add_argument("--regimes", nargs="+", default=REGIMES)
-    parser.add_argument("--seeds", nargs="+", type=int, default=SEEDS)
-    parser.add_argument("--severities", nargs="+", type=int, default=[3, 5])
-    parser.add_argument("--extra", action="store_true", help="the 4 extra corruptions instead of the 15 standard ones")
-    parser.add_argument("--domains", nargs="+", default=None, help="explicit domains instead, e.g. cifar101 or fog:3")
-    parser.add_argument("--reps", type=int, default=10)
-    parser.add_argument("--t0", type=int, default=10000, help="clean inputs before the shift")
-    parser.add_argument("--t1", type=int, default=30000, help="shifted inputs")
-    parser.add_argument("--t2", type=int, default=15000, help="clean inputs after the shift (return stream)")
-    parser.add_argument("--detectors", default=DETECTORS, help="JSON file with guard_kappa and start_kappa")
+    parser.add_argument("stream", choices=list(STREAMS))
     parser.add_argument("--workers", type=int, default=3)
-    parser.add_argument("--force", action="store_true", help="run again the jobs that already have a summary")
+    parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
-
-    if args.domains is None:
-        corruptions = EXTRA_CORRUPTIONS if args.extra else CORRUPTIONS
-        args.domains = [f"{corruption}:{severity}" for corruption in corruptions for severity in args.severities]
-    runs = [(dataset, regime, seed) for dataset in args.datasets for regime in args.regimes for seed in args.seeds]
-    jobs = []
-    for run in runs:
-        for domain in args.domains:
-            summary_path = os.path.join(args.out, "summary", f"{job_name(run, domain)}.csv")
-            if args.force or not os.path.exists(summary_path):
-                jobs.append((run, domain, args))
-    os.makedirs(args.out, exist_ok=True)
-    with open(os.path.join(args.out, "args.json"), "w") as f:
-        json.dump({"stream": args.stream, "t0": args.t0, "t1": args.t1, "t2": args.t2,
-                   "gamma": GAMMA, "pi": AUDIT_RATE, "reps": args.reps}, f, indent=2)
-    start_time = time.time()
-    if jobs:
-        if args.workers > 1:
-            with Pool(args.workers) as pool:
-                for _ in pool.imap_unordered(one_job, jobs, chunksize=1):
-                    pass
-        else:
-            for job in jobs:
-                one_job(job)
-    print(f"done in {time.time() - start_time:.0f}s", flush=True)
+    config = STREAMS[args.stream]
+    domains = [f"{corruption}:{severity}" for corruption in CORRUPTIONS for severity in config["severities"]]
+    jobs = [(run, domain, args.stream) for run in config["runs"] for domain in domains]
+    todo = [job for job in jobs if args.force or not os.path.exists(
+        os.path.join(config["out"], "summary", f"{job_name(job[0], job[1])}.csv"))]
+    with Pool(args.workers) as pool:
+        for _ in pool.imap_unordered(one_job, todo, chunksize=1):
+            pass
+    collect(args.stream, jobs)
 
 
 if __name__ == "__main__":

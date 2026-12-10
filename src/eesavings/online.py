@@ -10,12 +10,12 @@ import torch.nn.functional as F
 
 from eesavings.adaptation import MAX_ITER
 from eesavings.analysis import EPS, LAMBDAS, consistency_losses, macs_of, ucb_index
-from eesavings.fys import conf_measures, softmax
+from eesavings.fys import conf_measures
 
 # I 10.000 input di test di ogni domain: 4.000 per la calibration, 3.000 per il pool di adaptation
 # e 3.000 per il pool di evaluation. Lo stream pesca dai 6.000 input del pool e passa dal pool di adaptation a quello
 # di evaluation all'input T_SWITCH, così gli ultimi input non riusano immagini viste da un fit finito prima di
-# T_SWITCH. Se il detector parte tardi, il fit usa anche immagini del pool di evaluation.
+# T_SWITCH.
 N_CAL, N_ADAPT, N_EVAL = 4000, 3000, 3000
 N_POOL = N_ADAPT + N_EVAL
 T_SWITCH = 25000
@@ -24,13 +24,12 @@ T_SWITCH = 25000
 AUDIT_RATE = 0.05
 GAMMA = 2e-4
 # Parametri sperimentali della fase di adaptation con vector scaling: probabilità di audit durante la fase,
-# righe necessarie per il fit, una riga ogni HOLDOUT_EVERY tenuta da parte per il restart, threshold del test di restart
-# (in standard error) e window della moving average delle probabilità di exit 1.
+# righe necessarie per il fit, una riga ogni HOLDOUT_EVERY tenuta da parte per il restart e threshold del test di
+# restart (in standard error).
 AUDIT_RATE_ADAPT = 0.25
 N_TARGET = 3000
 HOLDOUT_EVERY = 4
 RESTART_TEST = 2.0
-EMA_WINDOW = 1000
 
 
 # Divide i 10.000 input di test in 4.000 di calibration e 6.000 di pool. Restituisce gli indici di calibration
@@ -121,17 +120,6 @@ def fit_vector_scaling(logits, weights=None):
     return scales, biases, evaluations
 
 
-# Probabilità softmax di exit 1 senza vector scaling, shape (N, C) in float32: le usano il detector e il guard.
-def exit1_probabilities(logits):
-    # Calcolo in float64; il risultato torna in float32.
-    return softmax(logits[:, 0].astype(np.float64), axis=1).astype(np.float32)
-
-
-# Distanza di total variation tra righe di probabilità (n_reps, C) e un riferimento: metà della distanza L1, (n_reps,).
-def tv_distance(probabilities, reference):
-    return 0.5 * np.abs(probabilities - reference).sum(axis=1)
-
-
 # Converte le chiamate della closure di L-BFGS in forward pass equivalenti della ResNet-20 plain.
 def fit_cost(evaluations, n_rows, n_classes, dataset):
     # Ogni chiamata fa scale e bias elemento per elemento su n_rows x n_classes valori, in forward e in backward
@@ -180,37 +168,35 @@ def ucb_lambda(logits, scores=None):
 # Stream deterministico per n_reps repetition parallele: domain di ogni step e riga del pool pescata.
 class Stream:
 
-    # segments è una lista [(domain, lunghezza), ...]; rows ha shape (n_reps, n_inputs) e passa dal pool di
-    # adaptation a quello di evaluation a T_SWITCH.
+    # segments è una lista [(domain, lunghezza), ...] con domain diversi, per esempio [("clean", 10000),
+    # ("fog:3", 30000)]; rows ha shape (n_reps, n_inputs) e passa dal pool di adaptation a quello di evaluation a
+    # T_SWITCH.
     def __init__(self, segments, n_reps, seed):
-        # Nomi dei domain senza duplicati, nell'ordine di comparsa (lo stream "return" torna a clean).
-        self.names = list(dict.fromkeys(name for name, _ in segments))
+        self.names = [name for name, _ in segments]
         # Indice del domain a ogni step, shape (n_inputs,).
-        self.domains = np.concatenate([np.full(length, self.names.index(name)) for name, length in segments])
+        self.domains = np.concatenate([np.full(length, index) for index, (_, length) in enumerate(segments)])
         n_inputs = len(self.domains)
         # Step di inizio di ogni segmento.
         self.starts = list(np.cumsum([0] + [length for _, length in segments])[:-1])
-        self.t_switch = min(T_SWITCH, n_inputs)
         rng = np.random.default_rng(seed)
-        # Sampling with replacement: righe 0..2999 (adaptation) prima di t_switch, 3000..5999 (evaluation) dopo.
+        # Sampling with replacement: righe 0..2999 (adaptation) prima di T_SWITCH, 3000..5999 (evaluation) dopo.
         self.rows = rng.integers(N_ADAPT, size=(n_reps, n_inputs))
-        self.rows[:, self.t_switch:] = N_ADAPT + rng.integers(N_EVAL, size=(n_reps, n_inputs - self.t_switch))
+        self.rows[:, T_SWITCH:] = N_ADAPT + rng.integers(N_EVAL, size=(n_reps, n_inputs - T_SWITCH))
 
 
 # Simula un metodo su tutte le repetition dello stream. method è il dizionario di run_online.method_spec:
 # - "fixed": una threshold fissa per segmento (clean_threshold, recalibrated_threshold), senza controller né audit;
 # - altrimenti il controller con audit (controller); "scores" sostituisce la max softmax con score fissi
-#   (controller_cost_aware); "adapt" aggiunge la fase di adaptation, che parte allo shift ("oracle",
-#   controller_maps_oracle) oppure dal detector con il guard ("detector", controller_maps_detector).
-# Restituisce per ogni step il costo netto (cost) e il disagreement con exit 9 (z), array (n_reps, n_inputs), e gli step
-# in cui ogni repetition ha iniziato la fase di adaptation. Ogni repetition fa al più una fase.
+#   (controller_cost_aware); "adapt" aggiunge la fase di adaptation, che parte esattamente allo shift
+#   (controller_maps_oracle) e finisce con un solo fit delle map.
+# Restituisce per ogni step il costo netto (cost) e il disagreement con exit 9 (z), array (n_reps, n_inputs).
 def simulate(stream, base, fractions, dataset, method, threshold_init, seed):
     rng = np.random.default_rng(seed)
     n_reps, n_inputs = stream.rows.shape
     all_reps = np.arange(n_reps)
     names = stream.names
-    # Una copia delle tabelle per ogni repetition, perché adaptation e guard le cambiano repetition per
-    # repetition: score (n_reps, N_POOL, 8) e prediction (n_reps, N_POOL, 9) per ogni domain.
+    # Una copia delle tabelle per ogni repetition, perché l'adaptation le cambia repetition per repetition:
+    # score (n_reps, N_POOL, 8) e prediction (n_reps, N_POOL, 9) per ogni domain.
     score_tables, prediction_tables = [], []
     for name in names:
         scores, predictions = tables(base["logits"][name])
@@ -219,31 +205,15 @@ def simulate(stream, base, fractions, dataset, method, threshold_init, seed):
         score_tables.append(np.broadcast_to(scores, (n_reps,) + scores.shape).copy())
         prediction_tables.append(np.broadcast_to(predictions, (n_reps,) + predictions.shape).copy())
     fixed_thresholds = method.get("fixed")
-    adapt = method.get("adapt")
-    label_free = adapt == "detector"
+    adapt = method.get("adapt", False)
     thresholds = np.full(n_reps, threshold_init, dtype=np.float64)
     out = {key: np.zeros((n_reps, n_inputs), dtype=np.float32) for key in ["cost", "z"]}
-    starts = []
 
-    # Stato della fase di adaptation per repetition: fase in corso, fase già fatta, buffer delle righe osservate
-    # e numero di righe utili al fit (quelle non di holdout).
+    # Stato della fase di adaptation per repetition: fase in corso, buffer delle righe osservate e numero di righe
+    # utili al fit (quelle non di holdout).
     in_phase = np.zeros(n_reps, dtype=bool)
-    phase_done = np.zeros(n_reps, dtype=bool)
     buffers = [[] for _ in range(n_reps)]
     n_fit_rows = np.zeros(n_reps, dtype=int)
-
-    if label_free:
-        # Le probabilità di exit 1 vengono dai logits originali, senza map: così le map fittate non cambiano
-        # il segnale che le fa partire o annullare.
-        exit1_tables = [exit1_probabilities(base["logits"][name]) for name in names]
-        # Media di riferimento sul clean (calibration) e moving average per repetition, shape (n_reps, C).
-        clean_mean = exit1_probabilities(base["cal"]["clean"]).mean(axis=0).astype(np.float64)
-        moving_mean = np.tile(clean_mean, (n_reps, 1))
-        # Tabelle senza map, per tornare indietro quando il guard scatta.
-        source_tables = [tables(base["logits"][name]) for name in names]
-        guard_reference = np.zeros_like(moving_mean)
-        guard_armed = np.zeros(n_reps, dtype=bool)
-        threshold_before_fit = np.zeros(n_reps)
 
     for t in range(n_inputs):
         domain = stream.domains[t]
@@ -251,30 +221,12 @@ def simulate(stream, base, fractions, dataset, method, threshold_init, seed):
         if fixed_thresholds is not None:
             segment = int(np.searchsorted(stream.starts, t, side="right") - 1)
             thresholds[:] = fixed_thresholds[segment]
-        if adapt is not None:
-            if adapt == "oracle":
-                # Partenza oracle: la fase inizia esattamente allo step dello shift (fine del primo segmento).
-                start = np.full(n_reps, t == stream.starts[1])
-            else:
-                # Detector: la fase parte quando la total variation tra moving average e media clean delle
-                # probabilità di exit 1 supera la threshold calibrated sul clean.
-                start = tv_distance(moving_mean, clean_mean) > method["start_kappa"]
-            new_phase = start & ~in_phase & ~phase_done
-            in_phase |= new_phase
-            starts += [(int(rep), t) for rep in np.flatnonzero(new_phase)]
+        if adapt and t == stream.starts[1]:
+            # Partenza oracle: la fase inizia per tutte le repetition esattamente allo shift (inizio del secondo
+            # segmento).
+            in_phase[:] = True
         # Riga del pool pescata da ogni repetition allo step t, shape (n_reps,).
         rows = stream.rows[:, t]
-        if label_free:
-            # Exponential moving average con weight 1 / EMA_WINDOW per il nuovo input.
-            moving_mean += (exit1_tables[domain][rows] - moving_mean) / EMA_WINDOW
-            # Guard: se le probabilità di exit 1 si allontanano dal riferimento salvato al fit, si torna alle head
-            # originali e alla threshold di prima del fit.
-            distance = tv_distance(moving_mean, guard_reference)
-            for rep in np.flatnonzero(guard_armed & (distance > method["guard_kappa"])):
-                for domain_index in range(len(names)):
-                    score_tables[domain_index][rep], prediction_tables[domain_index][rep] = source_tables[domain_index]
-                thresholds[rep] = threshold_before_fit[rep]
-                guard_armed[rep] = False
 
         # Exit dell'input corrente per ogni repetition: scores (n_reps, 8), predictions (n_reps, 9),
         # exits (n_reps,) con 8 = exit 9 se nessuna head supera la threshold.
@@ -294,7 +246,7 @@ def simulate(stream, base, fractions, dataset, method, threshold_init, seed):
             # se la stima supera EPS e scende altrimenti. Non c'è limite sopra 1.0: con threshold > 1 tutti gli
             # input arrivano a exit 9, non c'è disagreement e la threshold torna a scendere.
             thresholds = np.maximum(0.0, thresholds + GAMMA * (audited * disagree / audit_rate - EPS))
-        if adapt is None:
+        if not adapt:
             continue
 
         # Nel buffer vanno solo gli input di cui si conoscono i logits di exit 9: gli early exit con audit
@@ -320,7 +272,6 @@ def simulate(stream, base, fractions, dataset, method, threshold_init, seed):
             for domain_index, name in enumerate(names):
                 score_tables[domain_index][rep], prediction_tables[domain_index][rep] = tables(
                     base["logits"][name], scale, bias)
-            threshold_before = float(thresholds[rep])
             if holdout_rows:
                 holdout_logits = np.stack(
                     [base["logits"][names[domain_index]][row] for domain_index, row, _ in holdout_rows])
@@ -330,12 +281,7 @@ def simulate(stream, base, fractions, dataset, method, threshold_init, seed):
                 # più di RESTART_TEST standard error.
                 if abs(risk - EPS) > RESTART_TEST * standard_error:
                     thresholds[rep] = restart_lambda(holdout_logits, holdout_weights, fractions, scale, bias)
-            if label_free:
-                # Il guard si arma con la moving average al momento del fit e ricorda la threshold di prima.
-                guard_reference[rep] = moving_mean[rep]
-                guard_armed[rep] = True
-                threshold_before_fit[rep] = threshold_before
             # Fase chiusa: niente altri fit per questa repetition.
-            in_phase[rep], phase_done[rep] = False, True
+            in_phase[rep] = False
             buffers[rep], n_fit_rows[rep] = [], 0
-    return out, starts
+    return out

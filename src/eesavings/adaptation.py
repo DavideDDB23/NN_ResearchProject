@@ -72,20 +72,21 @@ def fit_head(features, teacher, source_weight, source_bias, l2):
 
 # Rifà il training degli exit 1..8 con distillation KL verso exit 9: fit sulle fit_rows e scelta del miglior l2 di ogni
 # head sulle held_rows. features (N, 4352) e logits (N, 9, C) sono quelli originali di tutte le righe. Restituisce i
-# logits (N, 9, C) con le 8 head adattate e l'exit 9 originale, più le chiamate della closure di L-BFGS di ogni head
-# (somma sui valori di L2_GRID), che servono al conto dei MAC del fit.
+# logits (N, 9, C) con le 8 head adattate e l'exit 9 originale, più i MAC del fit: ogni chiamata della closure di
+# L-BFGS fa forward e gradient dei weight del layer lineare (factor 2) sulle fit_rows. Sono esclusi i controlli di l2
+# sul holdout e le operazioni di softmax e KL.
 def adapt_heads(features, logits, fit_rows, held_rows, weights, biases):
     # Il teacher è la softmax dei logits di exit 9: probabilità con shape (righe, C) per il fit e per la scelta di l2.
     fit_teacher = F.softmax(torch.as_tensor(np.asarray(logits[fit_rows, -1]), dtype=torch.float32), dim=1)
     held_teacher = F.softmax(torch.as_tensor(np.asarray(logits[held_rows, -1]), dtype=torch.float32), dim=1)
-    new_weights, new_biases, evaluations = [], [], []
+    new_weights, new_biases, fit_macs = [], [], 0
     fit_blocks, held_blocks = split_by_exit(features[fit_rows]), split_by_exit(features[held_rows])
     for fit_block, held_block, source_weight, source_bias in zip(fit_blocks, held_blocks, weights, biases):
         fit_block, held_block = torch.as_tensor(fit_block), torch.as_tensor(held_block)
-        best, head_evaluations = None, 0
+        best = None
         for l2 in L2_GRID:
-            weight, bias, count = fit_head(fit_block, fit_teacher, source_weight, source_bias, l2)
-            head_evaluations += count
+            weight, bias, evaluations = fit_head(fit_block, fit_teacher, source_weight, source_bias, l2)
+            fit_macs += evaluations * 2 * fit_block.shape[0] * fit_block.shape[1] * fit_teacher.shape[1]
             # Evaluation su holdout senza gradient per selezionare la L2 penalty migliore per questa head.
             with torch.no_grad():
                 held_loss = distillation_loss(held_block, held_teacher, weight, bias).item()
@@ -93,7 +94,6 @@ def adapt_heads(features, logits, fit_rows, held_rows, weights, biases):
                 best = {"held_loss": held_loss, "weight": weight, "bias": bias}
         new_weights.append(best["weight"].numpy())
         new_biases.append(best["bias"].numpy())
-        evaluations.append(head_evaluations)
     # Logits delle 8 head adattate (N, 8, C) più exit 9 invariato (N, 1, C) -> (N, 9, C).
     adapted = np.concatenate([head_logits(features, new_weights, new_biases), logits[:, -1:]], axis=1)
-    return adapted, evaluations
+    return adapted, fit_macs

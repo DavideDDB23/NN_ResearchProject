@@ -1,51 +1,44 @@
 """Riassume i risultati offline: risk di `clean_threshold`, quota di savings clean che `recalibrated_threshold`
-mantiene, recupero di `head_adaptation`, payback, CIFAR-10.1 e controllo del certificate sul clean.
+mantiene, scomposizione del consistency risk e costo della recalibration, recupero e payback di `head_adaptation`,
+CIFAR-10.1 e controllo del certificate sul clean.
 
-Legge `results/offline.csv.gz`, `results/payback.csv` e `results/cifar101.csv` e stampa le tabelle senza scrivere file.
+Legge `results/offline.csv.gz` e `results/cifar101.csv` e stampa le tabelle senza scrivere file.
 """
 
 import numpy as np
 import pandas as pd
 
-from eesavings.analysis import DATASETS, DELTA, EPS
+from eesavings.analysis import DATASETS, EPS
+
+# Colonne che identificano una riga di risultati, a parte il metodo.
+KEYS = ["dataset", "regime", "seed", "corruption", "severity", "split"]
 
 
 # Confidence interval bootstrap al 95% per mean(cube) / mean(clean). cube contiene i savings di recalibrated_threshold
 # con shape (regimi, seed, corruption, split), clean quelli clean con shape (regimi, seed, split). I regimi restano
-# fissi, corruption e split resampled sono condivisi da tutte le network e il resampling dei seed avviene dentro ogni
-# regime.
+# fissi; corruption e split si ricampionano una volta per replica, uguali per tutte le network, e i seed si
+# ricampionano dentro ogni regime.
 def hierarchical_bootstrap(cube, clean, rng, n_boot=50000):
     n_regimes, n_seeds, n_corruptions, n_splits = cube.shape
     # Sampling with replacement per ogni replica bootstrap.
     corruption_draws = rng.integers(0, n_corruptions, size=(n_boot, n_corruptions))
     split_draws = rng.integers(0, n_splits, size=(n_boot, n_splits))
     seed_draws = rng.integers(0, n_seeds, size=(n_boot, n_regimes, n_seeds))
-
-    # Le repliche si elaborano a blocchi, per limitare la memoria usata dalle einsum.
-    ratios = np.empty(n_boot, dtype=np.float64)
-    chunk_size = 5000
-    regime_index = np.arange(n_regimes)[None, :, None]
-    for start in range(0, n_boot, chunk_size):
-        end = min(start + chunk_size, n_boot)
-        batch_size = end - start
-        split_batch = split_draws[start:end]
-        corruption_batch = corruption_draws[start:end]
-        seed_batch = seed_draws[start:end]
-        # Il sampling diventa un weight: ogni split (o corruption) pesa quante volte è stato estratto, diviso
-        # per il numero di draw. La weighted mean equivale alla media sul sample resampled.
-        split_weights = np.zeros((batch_size, n_splits), dtype=np.float64)
-        np.add.at(split_weights, (np.arange(batch_size)[:, None], split_batch), 1.0 / n_splits)
-        corruption_weights = np.zeros((batch_size, n_corruptions), dtype=np.float64)
-        np.add.at(corruption_weights, (np.arange(batch_size)[:, None], corruption_batch), 1.0 / n_corruptions)
-        # Media resampled di ogni network: numeratore e denominatore con shape (replica, regime, seed).
-        numerator_per_network = np.einsum("rscp,bc,bp->brs", cube, corruption_weights, split_weights)
-        denominator_per_network = np.einsum("rsp,bp->brs", clean, split_weights)
-        # Seed resampled dentro ogni regime: (replica, regime, seed estratto), poi somma su regimi e seed.
-        batch_index = np.arange(batch_size)[:, None, None]
-        numerator = numerator_per_network[batch_index, regime_index, seed_batch].sum(axis=(1, 2))
-        denominator = denominator_per_network[batch_index, regime_index, seed_batch].sum(axis=(1, 2))
-        ratios[start:end] = numerator / denominator
+    regimes = np.arange(n_regimes)[:, None]
+    ratios = np.empty(n_boot)
+    for replica in range(n_boot):
+        # Media di ogni network sulle corruption e sugli split estratti: shape (regimi, seed).
+        shifted = cube[:, :, corruption_draws[replica]][:, :, :, split_draws[replica]].mean(axis=(2, 3))
+        reference = clean[:, :, split_draws[replica]].mean(axis=2)
+        # Seed estratti dentro ogni regime, poi somma su regimi e seed.
+        seeds = seed_draws[replica]
+        ratios[replica] = shifted[regimes, seeds].sum() / reference[regimes, seeds].sum()
     return np.percentile(ratios, [2.5, 97.5])
+
+
+# Media per dataset e severity delle colonne indicate.
+def by_severity(table, columns):
+    return table.groupby(["dataset", "severity"])[columns].mean()
 
 
 # Per severity >= 3, quota del calo (clean - recalibrated_threshold) che head_adaptation recupera sugli stessi split,
@@ -77,7 +70,7 @@ def recovery_table(results, min_drop=0.01):
     return table
 
 
-# Stampa le sei tabelle del summary offline.
+# Stampa le otto tabelle del summary offline.
 def main():
     results = pd.read_csv("results/offline.csv.gz")
 
@@ -115,31 +108,62 @@ def main():
             print(f"   {dataset:8s} severity {severity}: recalibrated_threshold {recalibrated_savings:.3f} / clean "
                   f"{clean_savings:.3f} = {share:.3f} [{low:.3f}, {high:.3f}] ({share:.0%} [{low:.0%}, {high:.0%}])")
 
-    print("\n3. head_adaptation recovery of the clean - recalibrated_threshold savings drop (severity >= 3): median,")
+    # 3. Scomposizione media del risk alla threshold di recalibrated_threshold e harmful share E1 / risk. Sul clean
+    # (severity 0) la threshold clean è anche quella ricalibrata, quindi entrano le righe clean.
+    recalibrated = results[results.method.isin(["clean", "recalibrated_threshold"])]
+    table = by_severity(recalibrated, ["risk", "E1", "E2", "E3", "acc9"])
+    table["E1_share"] = table.E1 / table.risk
+    print(f"\n3. Consistency risk decomposition at recalibrated_threshold (eps = {EPS}):")
+    print(table.round(3).to_string())
+
+    # 4. clean_threshold viola spesso la consistency, ma il net accuracy gap G = E1 - E2 = acc9 - acc resta quasi
+    # sempre entro EPS. I suoi savings mostrano il calo che avviene già alla threshold clean; ricalibrare
+    # (recalibrated_threshold) toglie altri savings per poca accuracy. Le quote contano i casi (network, corruption,
+    # split).
+    clean_threshold = clean_threshold_rows.assign(G=clean_threshold_rows.E1 - clean_threshold_rows.E2)
+    recalibration_cost = clean_threshold.groupby(["dataset", "severity"]).agg(
+        clean_threshold_risk_above_eps=("risk", lambda risk: (risk > EPS).mean()),
+        clean_threshold_gap_within_eps=("G", lambda gap: (gap <= EPS).mean()))
+    shifted = by_severity(recalibrated[recalibrated.severity > 0], ["savings", "acc"])
+    kept = by_severity(clean_threshold, ["savings", "acc"])
+    recalibration_cost["clean_threshold_savings"] = kept.savings
+    recalibration_cost["savings_lost_by_recalibrating"] = kept.savings - shifted.savings
+    recalibration_cost["accuracy_gained_by_recalibrating"] = shifted.acc - kept.acc
+    print("\n4. Cost of recalibrating (recalibrated_threshold against clean_threshold):")
+    print(recalibration_cost.round(3).to_string())
+
+    print("\n5. head_adaptation recovery of the clean - recalibrated_threshold savings drop (severity >= 3): median,")
     print("   share of cases >= 0.25, seeds where that share is >= 0.5:")
     print(recovery_table(results).round(3).to_string())
 
-    print("\n4. head_adaptation payback at severity 3:")
-    payback = pd.read_csv("results/payback.csv")[["dataset", "recalibrated_threshold", "head_adaptation", "gain",
-                                                  "payback_inputs"]]
-    print(payback.round(3).to_string(index=False))
+    # 6. Payback a severity 3: costo medio dell'adaptation (fit più adapt_rows portate a exit 9, in forward della
+    # ResNet-20 plain) diviso il guadagno medio di savings per input di head_adaptation su recalibrated_threshold,
+    # sugli stessi casi (network, corruption, split).
+    severity3 = results[results.severity == 3]
+    paired = severity3[severity3.method == "head_adaptation"].merge(
+        severity3[severity3.method == "recalibrated_threshold"], on=KEYS, suffixes=("", "_recalibrated"))
+    payback = paired.groupby("dataset").agg(recalibrated_threshold=("savings_recalibrated", "mean"),
+                                            head_adaptation=("savings", "mean"),
+                                            adaptation_forwards=("adaptation_forwards", "mean"))
+    payback["gain"] = payback.head_adaptation - payback.recalibrated_threshold
+    payback["payback_inputs"] = payback.adaptation_forwards / payback.gain
+    print("\n6. head_adaptation payback at severity 3 (12 networks x 15 corruptions x 3 splits per dataset):")
+    print(payback.round(3).to_string())
 
-    print("\n5. CIFAR-10.1 (natural shift, mean over the 12 CIFAR-10 networks):")
+    print("\n7. CIFAR-10.1 (natural shift, mean over the 12 CIFAR-10 networks):")
     natural = pd.read_csv("results/cifar101.csv").mean(numeric_only=True)
     print(f"   clean_threshold risk {natural.clean_threshold_risk:.3f}; recalibrated_threshold savings "
           f"{natural.recalibrated_shifted:.3f} / clean {natural.recalibrated_clean:.3f} = "
           f"{natural.recalibrated_shifted / natural.recalibrated_clean:.0%}; savings gained by the offline maps "
           f"{natural.maps_gain:.3f}")
 
-    # Controllo del certificate sulle nostre reti: sul clean, quota delle prove (24 reti x 5 split) in cui il risk
-    # di evaluation alla threshold certificata supera EPS; con DELTA = 0.1 ci si aspetta al massimo circa il 10%.
+    # 8. Controllo empirico del certificate sul clean: prove (24 network x 5 split) in cui il risk misurato sulle
+    # 3.000 righe di evaluation supera EPS alla threshold certificata. Il certificate riguarda il risk sulla
+    # popolazione, quindi questo conteggio è un controllo e non una verifica di DELTA.
     clean = results[results.method == "clean"]
-    above = clean.risk > EPS
-    shares = above.groupby(clean.dataset).mean()
-    print(f"\n6. Certificate check on clean data (share of the 24 networks x 5 splits with risk above eps, "
-          f"delta = {DELTA}):")
-    print(f"   cifar10 {shares['cifar10']:.1%}, cifar100 {shares['cifar100']:.1%}, all {above.mean():.1%} of "
-          f"{len(above)} trials")
+    above = (clean.risk > EPS).groupby(clean.dataset).agg(above_eps="sum", trials="size")
+    print("\n8. Certificate check on clean data: trials (12 networks x 5 splits) with evaluation risk above eps:")
+    print(above.to_string())
 
 
 if __name__ == "__main__":

@@ -76,10 +76,11 @@ def main():
     # Le 2.000 immagini di CIFAR-10.1 divise in due metà fisse da 1.000.
     order = np.random.default_rng(0).permutation(len(np.load(os.path.join(OUT_DIR, "labels.npy"))))
     half_a, half_b = order[:len(order) // 2], order[len(order) // 2:]
-    # Il test clean CIFAR-10 diviso in due metà da 5.000 con seed 0: una per calibrare clean_threshold e l'altra per
-    # i fold clean.
+    # Il test clean CIFAR-10 diviso in due metà casuali da 5.000 con seed 0: una per calibrare clean_threshold e
+    # l'altra per i fold clean. Le righe restano nell'ordine della permutazione, così i primi 1.000 indici di ogni
+    # metà sono un campione casuale.
     clean_order = np.random.default_rng(0).permutation(10000)
-    calibration_rows, other_rows = np.sort(clean_order[:5000]), np.sort(clean_order[5000:])
+    calibration_rows, other_rows = clean_order[:5000], clean_order[5000:]
     results = []
     for regime in REGIMES:
         for seed in SEEDS:

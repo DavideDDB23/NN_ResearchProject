@@ -30,9 +30,11 @@ def train_one(dataset, regime, seed, device, workers):
     if device == "cuda":
         # Su GPU cudnn sceglie l'algoritmo di convoluzione più veloce per le shape usate.
         torch.backends.cudnn.benchmark = True
-    # Generator dedicato allo shuffle del train_loader; train_phase lo ri-semina all'inizio di ogni fase.
+    # Generator dedicato allo shuffle del train_loader; train_phase lo ri-semina all'inizio di ogni fase. I worker non
+    # sono persistenti: a ogni epoch ripartono con un seed preso dal generator, quindi ordine e augmentation di una fase
+    # dipendono solo dal suo seed, anche quando disjoint e mixed allenano il backbone nello stesso processo.
     generator = torch.Generator().manual_seed(seed)
-    loader_args = dict(num_workers=workers, persistent_workers=workers > 0, pin_memory=device == "cuda")
+    loader_args = dict(num_workers=workers, pin_memory=device == "cuda")
     train_loader = DataLoader(train_set, batch_size=BATCH_SIZE, shuffle=True, generator=generator, **loader_args)
     val_loader = DataLoader(val_set, batch_size=500, shuffle=False, **loader_args)
 

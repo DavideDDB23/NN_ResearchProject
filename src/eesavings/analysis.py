@@ -1,7 +1,5 @@
-"""Fornisce split offline, caricamento dei logits salvati, costi in MAC e scelta della threshold con UCB-WSR.
-
-Gli esperimenti offline dividono le 10.000 immagini di test in 4.000 adaptation, 3.000
-calibration e 3.000 evaluation; gli stream online usano invece `online.disjoint_pools`.
+"""Fornisce costanti e percorsi comuni, caricamento dei logits salvati, costi in MAC, consistency loss e scelta della
+threshold con UCB-WSR.
 """
 
 import functools
@@ -9,7 +7,7 @@ import os
 
 import numpy as np
 
-from eesavings.data import N_TEST, NUM_CLASSES
+from eesavings.data import NUM_CLASSES
 from eesavings.fys import compute_exits, conf_measures, ucb_lam
 from eesavings.models import MultiExitResNet20, exit_costs
 
@@ -24,9 +22,6 @@ SEEDS = [0, 1, 2]
 EPS, DELTA = 0.05, 0.1
 # Grid decrescente di 201 threshold da 1.0 (nessun early exit) a 0.0, più fitta vicino a 1.0.
 LAMBDAS = np.concatenate([[1.0], 1 - np.logspace(-4, 0, 200)])
-# Dimensioni degli split offline sulle 10.000 immagini di test (le restanti 3.000 sono di evaluation).
-N_ADAPT = 4000
-N_CAL = 3000
 
 
 # Restituisce il path della cartella di una specifica network (dataset, regime, seed).
@@ -49,11 +44,6 @@ def load_logits(dataset, regime, seed, corruption=None, severity=None):
     return np.asarray(all_severities[severity - 1])
 
 
-# Carica le 10.000 label di test salvate insieme ai logits di una network.
-def load_labels(dataset, regime, seed):
-    return np.load(os.path.join(run_dir(dataset, regime, seed), "preds", "test_labels.npy"))
-
-
 # MAC cumulativi per uscire a ogni exit 1..9 e MAC della ResNet-20 plain senza head intermedie, contati con
 # models.exit_costs su una network nuova (i MAC non dipendono dai weight). Il conto si fa una volta per dataset.
 @functools.lru_cache(maxsize=None)
@@ -66,18 +56,6 @@ def macs_of(dataset):
 def fractions_of(dataset):
     costs, full_cost = macs_of(dataset)
     return costs / full_cost
-
-
-# Genera n_trials split deterministici (adapt, cal, eval) condivisi da tutte le network (seed fisso).
-def make_splits(n_trials, seed=0):
-    rng = np.random.default_rng(seed)
-    splits = []
-    for _ in range(n_trials):
-        # Nuova permutazione per ogni trial: le prime N_ADAPT posizioni sono adaptation, le N_CAL successive
-        # calibration e il resto (3.000) evaluation.
-        order = rng.permutation(N_TEST)
-        splits.append((order[:N_ADAPT], order[N_ADAPT:N_ADAPT + N_CAL], order[N_ADAPT + N_CAL:]))
-    return splits
 
 
 # Restituisce le matrici (K, N) di consistency loss binaria e exit 1-based su tutta la grid LAMBDAS.
@@ -103,11 +81,3 @@ def ucb_index(cal_losses):
     # quindi l'avviso di numpy si ignora.
     with np.errstate(divide="ignore"):
         return ucb_lam(cal_losses, EPS, DELTA)
-
-
-# Threshold scelta, consistency risk e MAC savings alla threshold LAMBDAS[threshold_index], sulle righe indicate.
-# Il risk si media in float64: in float32 un risk pari a EPS (es. 150 / 3000) risulterebbe appena sopra EPS.
-def measure(losses, exits, threshold_index, rows, fractions):
-    return {"lambda": float(LAMBDAS[threshold_index]),
-            "risk": float(losses[threshold_index, rows].mean(dtype=np.float64)),
-            "savings": float(1.0 - fractions[exits[threshold_index, rows] - 1].mean())}

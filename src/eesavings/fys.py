@@ -1,11 +1,10 @@
 """Funzioni di Fast yet Safe (metodj/RC-EENN, commit 3db9a52) usate dal progetto, copiate senza modifiche.
 
 Il progetto calibra la threshold con conf_measures, compute_exits e ucb_lam (che usa ucb_wsr e find_first_gap) e
-calcola le probabilità con softmax; `export_outputs.py` misura l'accuracy di ogni exit con get_preds_per_exit e
-get_acc_per_exit. ucb_hb e hb_p_value restano perché ucb_lam le chiama per il bound di Hoeffding-Bentkus, che il
-progetto non usa. Le altre funzioni del file originale (riproduzione del paper, CRC, LTT) non servono e non sono
-incluse. Gli exit sono 1-based (`1..L`), il confronto è stretto (`confidence > threshold`) e le grid di threshold sono
-in ordine decrescente.
+calcola le probabilità con softmax. ucb_hb e hb_p_value restano perché ucb_lam le chiama per il bound di
+Hoeffding-Bentkus, che il progetto non usa. Le altre funzioni del file originale (riproduzione del paper, CRC, LTT,
+accuracy per exit) non servono e non sono incluse. Gli exit sono 1-based (`1..L`), il confronto è stretto
+(`confidence > threshold`) e le grid di threshold sono in ordine decrescente.
 """
 
 import numpy as np
@@ -49,19 +48,6 @@ def compute_exits(conf: np.ndarray, threshold: float) -> np.ndarray:
     assert np.all(exits >= 1) and np.all(exits <= conf.shape[1])
 
     return exits
-
-
-# Dai logits (N, L, C) restituisce un dizionario {exit 0-based: classi predette con shape (N,)}.
-def get_preds_per_exit(logits: np.ndarray):
-    L = logits.shape[1]
-    preds = np.argmax(logits, axis=2)
-    return {l: preds[:, l] for l in range(L)}
-
-
-# Accuracy top-1 di ogni exit, a partire dal dizionario di get_preds_per_exit.
-def get_acc_per_exit(preds, targets: np.ndarray):
-    L = len(preds)
-    return [(targets == preds[l]).sum() / len(targets) for l in range(L)]
 
 
 # Softmax numpy lungo axis; sottrarre il massimo prima dell'esponenziale evita overflow.

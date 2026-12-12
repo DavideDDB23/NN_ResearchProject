@@ -47,7 +47,7 @@ def measure(losses, exits, correct, index, rows, fractions):
     right_used, right_exit9 = correct[rows, used - 1], correct[rows, -1]
     # Ogni disagreement rientra in un solo gruppo. In E1 sbaglia solo l'early exit, in E2 solo l'exit 9.
     # In E3 entrambi sbagliano e predicono classi diverse. Quindi risk = E1 + E2 + E3.
-    # La media in float64 evita di contare 150 disagreement su 3.000 come un risk superiore al 5%.
+    # La media dei bool è accumulata in float64: evita di contare 150 disagreement su 3.000 come un risk superiore al 5%.
     return {"lambda": float(LAMBDAS[index]), "risk": float(disagree.mean()),
             "savings": float(1.0 - fractions[used - 1].mean()),
             "E1": float((disagree & right_exit9).mean()), "E2": float((disagree & right_used).mean()),
@@ -158,6 +158,7 @@ def main():
     pending = [run for run in all_runs() if args.force or not os.path.exists(run_file(*run))]
     if pending:
         with Pool(args.workers) as pool:
+            # chunksize=1: una rete per chiamata, così un processo libero prende subito la rete successiva.
             pool.map(analyse_run, pending, chunksize=1)
 
     results = pd.concat([pd.read_csv(run_file(*run)) for run in all_runs()], ignore_index=True)

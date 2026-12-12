@@ -32,6 +32,7 @@ def print_paired(table, comparisons):
         for (dataset, severity), group in difference.groupby(["dataset", "severity"]):
             # Il bootstrap riguarda i net savings. pos indica la quota di casi in cui A risparmia
             # più di B e drisk è la differenza media di risk.
+            # Dentro il gruppo (dataset, severity) ogni colonna domain è una delle 15 corruption a quella severity.
             low, high = bootstrap_interval(group.pivot(index=["regime", "seed"], columns="domain", values="net"))
             print(f"      {dataset:8s} sev {severity}: {group.net.mean():+.4f} [{low:+.4f}, {high:+.4f}] "
                   f"(pos {(group.net > 0).mean():.2f}, drisk {group.risk.mean():+.4f})")

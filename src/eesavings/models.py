@@ -1,4 +1,4 @@
-"""ResNet-20 per CIFAR con otto exit intermedi e un classifier finale. B è il batch size e C il numero di classi."""
+"""ResNet-20 per CIFAR con 8 exit intermedi e un classifier finale. B è il batch size e C il numero di classi."""
 
 from copy import deepcopy
 
@@ -9,16 +9,16 @@ from torch.utils.flop_counter import FlopCounterMode
 
 from eesavings.data import to_tensor_batch
 
-# Ogni coppia indica i canali e il lato della feature map dopo uno dei primi otto blocchi.
+# Ogni coppia è (channels, size) dopo uno dei primi 8 blocchi; size = height = width (feature map quadrate: 32×32, 16×16, 8×8).
 HEAD_SHAPES = [(16, 32)] * 3 + [(32, 16)] * 3 + [(64, 8)] * 2
 # Dopo il pooling 4 × 4, ogni exit fornisce 256, 512 o 1024 feature.
 FEATURE_DIMS = [channels * 4 * 4 for channels, _ in HEAD_SHAPES]
 N_EXITS = len(HEAD_SHAPES) + 1
 
 
-# Inizializzazione e blocco residuo adattati dalla ResNet per CIFAR di Yerlan Idelbayev.
+# Inizializzazione e blocco residuo adattati dalla ResNet per CIFAR.
 def _weights_init(module):
-    """Inizializza i pesi di Conv2d e Linear con Kaiming normal."""
+    """Inizializza i pesi di Conv2d e Linear con He initialization."""
     if isinstance(module, (nn.Linear, nn.Conv2d)):
         nn.init.kaiming_normal_(module.weight)
 
@@ -38,8 +38,8 @@ class BasicBlock(nn.Module):
         out = F.relu(self.bn1(self.conv1(x)))
         out = self.bn2(self.conv2(out))
         if self.stride == 2:
-            # Lo shortcut A dimezza il lato con il subsampling e raddoppia i canali senza pesi aggiuntivi.
-            # Lo zero padding aggiunge 8 canali per lato nel blocco 4 e 16 per lato nel blocco 7.
+            # Lo shortcut A dimezza il lato con il subsampling e raddoppia i channels senza pesi aggiuntivi.
+            # Lo zero padding aggiunge 8 channels per lato nel blocco 4 e 16 per lato nel blocco 7.
             pad = x.shape[1] // 2
             x = F.pad(x[:, :, ::2, ::2], (0, 0, 0, 0, pad, pad))
         return F.relu(out + x)
@@ -59,11 +59,11 @@ class PooledHead(nn.Module):
         self.confidence = nn.Linear(channels * 16, 1)
 
     def forward(self, x):
-        # Da (B, canali, size, size) a (B, canali, 4, 4). Il peso alpha è appreso senza vincoli.
+        # Da (B, channels, height, width) a (B, channels, 4, 4). Il peso alpha è appreso senza vincoli.
         mixed = self.alpha * self.max_pool(x) + (1 - self.alpha) * self.avg_pool(x)
-        # Il flatten produce (B, canali * 16). Il classifier restituisce i logits (B, C).
+        # Il flatten produce (B, channels * 16). Il classifier restituisce i logits (B, C).
         features = mixed.flatten(1)
-        # La proiezione (B, 1) conta nei MAC, ma scartiamo il suo output.
+        # Il layer confidence produce (B, 1): conta nei MAC, ma il suo output è scartato.
         # Per l'early exit usiamo la max softmax o lo score cost-aware, entrambi ricavati dai logits.
         self.confidence(features)
         return self.classifier(features), features
@@ -80,7 +80,7 @@ class MultiExitResNet20(nn.Module):
         self.layer2 = nn.ModuleList([BasicBlock(16, 32, stride=2), BasicBlock(32, 32), BasicBlock(32, 32)])
         self.layer3 = nn.ModuleList([BasicBlock(32, 64, stride=2), BasicBlock(64, 64), BasicBlock(64, 64)])
         self.fc = nn.Linear(64, num_classes)
-        # Kaiming normal solo sul backbone. Le head create dopo mantengono l'inizializzazione di PyTorch.
+        # He initialization solo sul backbone. Le head create dopo mantengono l'inizializzazione di PyTorch.
         self.apply(_weights_init)
 
         self.heads = nn.ModuleList([PooledHead(channels, size, num_classes) for channels, size in HEAD_SHAPES])

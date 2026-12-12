@@ -56,6 +56,7 @@ def fig1_offline_savings(results):
     # Si calcola la media dei savings su seed, corruption e split. A severity 0 i metodi coincidono sul clean.
     table = results[results.method != "head_adaptation"].groupby(groups).savings.mean().reset_index(name="value")
     clean = table[table.method == "clean"]
+    # Il punto clean a severity 0 è la partenza comune: lo copio come prima riga di entrambe le curve.
     table = pd.concat([table[table.method != "clean"], clean.assign(method="clean_threshold"),
                        clean.assign(method="recalibrated_threshold")])
     table = table.sort_values(groups)
@@ -178,6 +179,7 @@ def fig3_online_step_shift():
     curves = pd.read_csv("results/online_curves.csv.gz")
     methods = ["clean_threshold", "recalibrated_threshold", "controller", "controller_cost_aware",
                "controller_maps_oracle"]
+    # Distanza minima tra le label finali, tarata sulla scala y dei due dataset.
     label_gap = {"cifar10": 0.022, "cifar100": 0.0127}
     with plt.rc_context(PLOT_RC):
         fig, axes = plt.subplots(2, 2, figsize=(7.6, 4.0), sharex=True)

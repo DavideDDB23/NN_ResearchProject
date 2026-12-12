@@ -37,7 +37,7 @@ def load_logits(dataset, regime, seed, corruption=None, severity=None):
     preds_dir = os.path.join(run_dir(dataset, regime, seed), "preds")
     if corruption is None:
         return np.load(os.path.join(preds_dir, "test_logits.npy"))
-    # Le severity 1–5 corrispondono agli indici 0–4. mmap legge solo le pagine richieste.
+    # Le severity 1–5 corrispondono agli indici 0–4.
     path = os.path.join(preds_dir, "cifar_c", f"{corruption}_logits.npy")
     return np.load(path, mmap_mode="r")[severity - 1]
 

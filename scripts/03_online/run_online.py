@@ -120,6 +120,7 @@ def collect(jobs):
         if domain.endswith(":3"):
             for method in METHODS:
                 with np.load(os.path.join(OUT_DIR, "curves", f"{name}_{method}.npz")) as data:
+                    # data["cost"] è il costo medio del blocco: 1 − cost è il suo net saving. z è già una frequenza.
                     curves.setdefault((dataset, method), []).append((1.0 - data["cost"], data["z"]))
     rows = []
     for (dataset, method), entries in curves.items():

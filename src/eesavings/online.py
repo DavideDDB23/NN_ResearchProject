@@ -117,6 +117,7 @@ def risk_at(logits, weights, scale, bias, threshold):
     normalized = weights / weights.sum()
     # Il risk è la quota pesata di input per cui la classe scelta cambia rispetto all'exit 9.
     risk = float((normalized * disagree).sum())
+    # Lo standard error pesa gli scarti quadratici con i pesi normalizzati al quadrato.
     return risk, float(np.sqrt(((disagree - risk) ** 2 * normalized ** 2).sum()))
 
 
@@ -133,6 +134,7 @@ def restart_lambda(logits, weights, fractions, scale, bias):
     risk = (disagree * normalized).sum(axis=1)
     savings = 1.0 - (fractions[exits] * normalized).sum(axis=1)
     # Dove il risk pesato supera EPS, sostituiamo i savings con −inf per escludere la threshold da argmax.
+    # Se nessuna threshold è ammessa, argmax restituisce 0 e resta lambda = 1, la scelta sicura.
     best = int(np.argmax(np.where(risk <= EPS, savings, -np.inf)))
     return float(LAMBDAS[best])
 

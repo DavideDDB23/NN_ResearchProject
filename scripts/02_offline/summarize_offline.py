@@ -24,6 +24,7 @@ def hierarchical_bootstrap(cube, clean, rng, n_boot=50000):
         shifted = cube[:, :, corruption_draws[replica]][:, :, :, split_draws[replica]].mean(axis=(2, 3))
         reference = clean[:, :, split_draws[replica]].mean(axis=2)
         seeds = seed_draws[replica]
+        # shifted[regimes, seeds] seleziona, per ogni regime, i seed estratti in questa replica.
         ratios[replica] = shifted[regimes, seeds].sum() / reference[regimes, seeds].sum()
     return np.percentile(ratios, [2.5, 97.5])
 

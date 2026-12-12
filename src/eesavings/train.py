@@ -1,4 +1,4 @@
-"""Training delle ResNet-20 multi-exit. Ciascuno dei quattro regimi dura in totale 320 epoche."""
+"""Training delle ResNet-20 multi-exit. B è il batch size e C il numero di classi. Ciascuno dei quattro regimi dura in totale 320 epoche."""
 
 import os
 

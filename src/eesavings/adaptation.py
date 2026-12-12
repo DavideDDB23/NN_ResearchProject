@@ -1,4 +1,4 @@
-"""Head adaptation offline senza label. Si aggiornano solo i layer lineari delle otto head."""
+"""Head adaptation offline senza label. Si aggiornano solo i layer lineari delle 8 head."""
 
 import os
 
@@ -25,7 +25,7 @@ def cast_features(features):
 
 
 def split_by_exit(features):
-    """Divide le feature (N, 4352) in otto array float32 (N, D), uno per exit, con D pari a 256, 512 o 1024."""
+    """Divide le feature (N, 4352) in 8 array float32 (N, D), uno per exit, con D pari a 256, 512 o 1024."""
     # Le somme cumulative 256, 512, 768, ... indicano i punti di taglio. L'ultima è la fine dell'array.
     ends = np.cumsum(FEATURE_DIMS)
     return np.split(np.asarray(features, dtype=np.float32), ends[:-1], axis=1)
@@ -40,7 +40,7 @@ def head_weights(network_dir):
 
 
 def head_logits(features, weights, biases):
-    """Calcola i logits (N, 8, C) delle otto head partendo dalle feature salvate."""
+    """Calcola i logits (N, 8, C) delle 8 head partendo dalle feature salvate."""
     blocks = split_by_exit(features)
     return np.stack([block @ weight.T + bias for block, weight, bias in zip(blocks, weights, biases)], axis=1)
 

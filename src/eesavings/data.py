@@ -67,17 +67,17 @@ def cifar_arrays(dataset):
 def load_cifar_c(dataset, corruption):
     """Legge una corruption di CIFAR-C con shape (severity, N, 32, 32, 3)."""
     path = os.path.join("data", CIFAR_C_FOLDER[dataset], f"{corruption}.npy")
-    # Nel tensore (5, 10000, 32, 32, 3) ogni severity segue l'ordine del test clean.
-    # Possiamo quindi riusare le stesse label per tutte e cinque le severity.
+    # I cinque blocchi seguono l'ordine del test clean: la riga i è la stessa
+    # immagine a ogni severity, quindi le righe restano allineate tra domini.
     images = np.load(path, mmap_mode="r")
     return images.reshape(len(SEVERITIES), N_TEST, 32, 32, 3)
 
 
 def to_tensor_batch(images, dataset):
     """Normalizza un batch di immagini uint8 (B, 32, 32, 3) e restituisce un tensore float (B, 3, 32, 32)."""
-    # permute sposta i canali al secondo asse. La divisione per 255 porta i valori tra 0 e 1.
+    # permute sposta i channels al secondo asse. La divisione per 255 porta i valori tra 0 e 1.
     pixels = torch.tensor(images).permute(0, 3, 1, 2).float() / 255.0
-    # La shape (1, 3, 1, 1) applica media e deviazione standard di ogni canale a tutto il batch per broadcasting.
+    # La shape (1, 3, 1, 1) applica a tutto il batch media e deviazione standard dei tre channels (broadcasting).
     mean = torch.tensor(MEAN[dataset]).view(1, 3, 1, 1)
     std = torch.tensor(STD[dataset]).view(1, 3, 1, 1)
     return (pixels - mean) / std

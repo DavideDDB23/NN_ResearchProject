@@ -26,6 +26,7 @@ def train_one(dataset, regime, seed, device, workers):
         # cuDNN seleziona l'algoritmo di convoluzione più veloce per le shape del modello.
         torch.backends.cudnn.benchmark = True
     # Un generatore dedicato controlla l'ordine dei batch. Ogni fase reimposta il proprio seed.
+    # I worker non persistenti ripartono da questo generatore a ogni epoca: ordine e augmentation dipendono solo dal seed di fase.
     generator = torch.Generator().manual_seed(seed)
     loader_args = dict(num_workers=workers, pin_memory=device == "cuda")
     train_loader = DataLoader(train_set, batch_size=BATCH_SIZE, shuffle=True, generator=generator, **loader_args)

@@ -1,8 +1,4 @@
-"""Simula stream online di early exit su pool disgiunti di calibration, adaptation ed evaluation.
-
-Questo modulo usa exit 0-based (`0..8`, dove `8` è exit 9) e fa avanzare tutte le
-repetition dello stream in parallelo sull'asse 0.
-"""
+"""Simula l'early exit online prima e dopo uno shift, con gli stessi input per tutti i metodi."""
 
 import numpy as np
 import torch
@@ -10,98 +6,85 @@ import torch.nn.functional as F
 
 from eesavings.adaptation import MAX_ITER
 from eesavings.analysis import EPS, LAMBDAS, consistency_losses, macs_of, ucb_index
-from eesavings.fys import conf_measures
+from eesavings.fys import conf_measures, first_exit
 
-# I 10.000 input di test di ogni domain: 4.000 per la calibration, 3.000 per il pool di adaptation
-# e 3.000 per il pool di evaluation. Lo stream pesca dai 6.000 input del pool e passa dal pool di adaptation a quello
-# di evaluation all'input T_SWITCH, così gli ultimi input non riusano immagini viste da un fit finito prima di
-# T_SWITCH.
+# Il test set è diviso in tre pool disgiunti. A T_SWITCH lo stream passa dal pool
+# di adaptation a quello di evaluation. Lo shift avviene prima, dopo il tratto clean.
 N_CAL, N_ADAPT, N_EVAL = 4000, 3000, 3000
 N_POOL = N_ADAPT + N_EVAL
 T_SWITCH = 25000
 
-# Parametri sperimentali del controller online della threshold: probabilità di audit e step size dell'aggiornamento.
+# A ogni early exit il controller ha il 5% di probabilità di fare un audit fino all'exit 9.
+# GAMMA regola quanto cambia la threshold a ogni step.
 AUDIT_RATE = 0.05
 GAMMA = 2e-4
-# Parametri sperimentali della fase di adaptation con vector scaling: probabilità di audit durante la fase,
-# righe necessarie per il fit, una riga ogni HOLDOUT_EVERY tenuta da parte per il restart e threshold del test di
-# restart (in standard error).
+# Durante l'adaptation la probabilità di audit sale al 25%.
 AUDIT_RATE_ADAPT = 0.25
 N_TARGET = 3000
 HOLDOUT_EVERY = 4
 RESTART_TEST = 2.0
 
 
-# Divide i 10.000 input di test in 4.000 di calibration e 6.000 di pool. Restituisce gli indici di calibration
-# e quelli del pool: prima i 3.000 di adaptation, poi i 3.000 di evaluation.
 def disjoint_pools(n=10000, seed=0):
+    """Separa le 4.000 immagini di calibration dalle 6.000 immagini dello stream."""
     order = np.random.default_rng(seed).permutation(n)
     calibration = order[:N_CAL]
     adaptation = order[N_CAL:N_CAL + N_ADAPT]
     evaluation = order[N_CAL + N_ADAPT:]
-    # Le due parti restano separate: le righe 0..2999 del pool sono di adaptation, 3000..5999 di evaluation.
+    # Nel pool gli indici 0–2999 servono per l'adaptation e 3000–5999 per l'evaluation.
     return np.sort(calibration), np.concatenate([np.sort(adaptation), np.sort(evaluation)])
 
 
-# Rango casuale fisso (seed 1) di ogni riga del pool: decide se la riga va nell'holdout. Dipende dalla riga e non
-# dall'ordine di arrivo, quindi la stessa immagine pescata più volte resta sempre nello stesso split.
+# Il seed è fisso. Anche se lo stream ripete un'immagine, questa resta sempre nello stesso split.
 HOLDOUT_RANK = np.random.default_rng(1).permutation(N_POOL)
 
 
-# Dice se la riga del pool appartiene all'holdout (una riga su 4) usato per decidere il restart della threshold.
 def is_holdout(row):
+    """Riserva una riga su quattro al test di restart della threshold."""
     return HOLDOUT_RANK[row] % HOLDOUT_EVERY == HOLDOUT_EVERY - 1
 
 
-# Applica scale e bias per classe agli exit 1..8 e lascia invariato exit 9; senza map restituisce i logits originali.
 def apply_vector_scaling(logits, scale, bias):
+    """Applica scale e bias per classe agli exit 1–8 e lascia invariato l'exit 9."""
     if scale is None:
         return logits
     mapped = logits.copy()
-    # scale e bias (8, C) -> (1, 8, C), in broadcasting su tutti gli N input di logits[:, :8] (N, 8, C).
-    mapped[:, :8] = logits[:, :8] * scale[None] + bias[None]
+    # Il broadcasting tratta scale e bias (8, C) come (1, 8, C) e li applica ai logits (N, 8, C).
+    mapped[:, :8] = logits[:, :8] * scale + bias
     return mapped
 
 
-# Tabelle usate dalla simulazione, con vector scaling opzionale: score degli exit 1..8 (N, 8) in float32
-# e classi predette dei 9 exit (N, 9) in int16.
-def tables(logits, scale=None, bias=None):
+def tables(logits, scale=None, bias=None, scores=None):
+    """Dai logits (N, 9, C) ricava gli score float32 (N, 8) e le classi predette int16 (N, 9)."""
     mapped = apply_vector_scaling(logits, scale, bias)
-    # Score max softmax di Fast yet Safe (fys.conf_measures). Lo score di exit 9 non serve: chi arriva a exit 9
-    # esce comunque lì.
-    return conf_measures(mapped)[:, :8].astype(np.float32), mapped.argmax(axis=-1).astype(np.int16)
+    # Gli score servono solo per gli exit 1–8. Il controller cost-aware li fornisce già calcolati.
+    if scores is None:
+        scores = conf_measures(mapped[:, :8])
+    return scores, mapped.argmax(axis=-1).astype(np.int16)
 
 
-# Primo exit 0-based con score > threshold lungo l'ultimo asse di scores, oppure 8 (exit 9) se nessuno la supera.
-# È la regola di fys.compute_exits, ma vettorializzata con una threshold per repetition (compute_exits ne accetta
-# una sola per chiamata) e senza il vincolo threshold <= 1, perché il controller online può portarla sopra 1.
-def first_exit(scores, threshold):
-    above = scores > threshold
-    return np.where(above.any(axis=-1), above.argmax(axis=-1), 8)
-
-
-# Fit del vector scaling per classe sugli exit 1..8 con distillation KL verso exit 9.
-# Con weights usa weight self-normalized; restituisce (scales, biases, numero di chiamate della closure).
 def fit_vector_scaling(logits, weights=None):
-    # Un solo thread per processo, perché i job girano già in parallelo su più processi.
+    """Impara scale e bias per avvicinare le probabilità delle head a quelle del teacher. La rete resta fissa."""
+    # I job girano già su processi separati.
     torch.set_num_threads(1)
-    # Il teacher è la softmax di exit 9, shape (N, C), uguale per tutte le 8 head.
+    # La softmax dell'exit 9 è il teacher (N, C) per tutte le head.
     teacher = F.softmax(torch.as_tensor(logits[:, 8], dtype=torch.float32), dim=1)
     if weights is not None:
-        # Weight inversi alla inclusion probability, normalizzati a somma 1 (self-normalized estimator).
-        weights = torch.as_tensor(np.asarray(weights, np.float64) / np.sum(weights), dtype=torch.float32)
+        # Normalizziamo i pesi inversi alla probabilità di inclusione in modo che la loro somma sia 1.
+        weights = torch.as_tensor(weights / weights.sum(), dtype=torch.float32)
     n_classes = logits.shape[2]
+    # Le due matrici (8, C) contengono una coppia di parametri per exit intermedio e classe.
     scales = np.ones((8, n_classes), np.float32)
     biases = np.zeros((8, n_classes), np.float32)
     evaluations = 0
-    # Un fit indipendente per ciascuna delle 8 head, partendo dalla map identità (scale 1, bias 0).
+    # Ogni head parte dalla mappa identità (scale 1, bias 0) e minimizza la KL tra teacher e head.
     for head in range(8):
         head_logits = torch.as_tensor(np.ascontiguousarray(logits[:, head]), dtype=torch.float32)
         scale = torch.ones(n_classes, requires_grad=True)
         bias = torch.zeros(n_classes, requires_grad=True)
         optimizer = torch.optim.LBFGS([scale, bias], max_iter=MAX_ITER, line_search_fn="strong_wolfe")
 
-        # Calcola la weighted KL tra teacher e head scalata e conta la chiamata (L-BFGS la richiama più volte per step).
+        # L-BFGS può ricalcolare loss e gradiente più volte per step. Ogni chiamata ha un costo.
         def closure():
             nonlocal evaluations
             evaluations += 1
@@ -110,7 +93,7 @@ def fit_vector_scaling(logits, weights=None):
             if weights is None:
                 loss = F.kl_div(log_probabilities, teacher, reduction="batchmean")
             else:
-                # KL per riga (somma sulle classi, shape (N,)), poi weighted sum con i weight normalizzati.
+                # La somma sulle C classi dà una KL per input (N,), poi si calcola la media pesata.
                 loss = (weights * F.kl_div(log_probabilities, teacher, reduction="none").sum(dim=1)).sum()
             loss.backward()
             return loss
@@ -120,168 +103,153 @@ def fit_vector_scaling(logits, weights=None):
     return scales, biases, evaluations
 
 
-# Converte le chiamate della closure di L-BFGS in forward pass equivalenti della ResNet-20 plain.
 def fit_cost(evaluations, n_rows, n_classes, dataset):
-    # Ogni chiamata fa scale e bias elemento per elemento su n_rows x n_classes valori, in forward e in backward
-    # (factor 2); il totale è diviso per i MAC di una forward della ResNet-20 plain.
+    """Esprime il costo del fit in forward pass equivalenti della ResNet-20 plain."""
+    # Il fattore 2 conta il forward e il backward su n_rows × n_classes valori.
     return evaluations * 2 * n_rows * n_classes / macs_of(dataset)[1]
 
 
-# Consistency risk alla threshold data, stimato con importance weighting self-normalized, e il suo standard error.
 def risk_at(logits, weights, scale, bias, threshold):
+    """Stima il consistency risk e il suo standard error sull'holdout, usando i pesi di campionamento."""
     scores, predictions = tables(logits, scale, bias)
     exits = first_exit(scores, threshold)
-    # 1 se la prediction all'exit scelto differisce da quella di exit 9.
     disagree = (predictions[np.arange(len(exits)), exits] != predictions[:, 8]).astype(float)
     normalized = weights / weights.sum()
+    # Il risk è la quota pesata di input per cui la classe scelta cambia rispetto all'exit 9.
     risk = float((normalized * disagree).sum())
     return risk, float(np.sqrt(((disagree - risk) ** 2 * normalized ** 2).sum()))
 
 
-# Sceglie in LAMBDAS la threshold con i savings pesati più alti tra quelle con risk pesato <= EPS.
-# Se nessuna rispetta EPS, argmax su soli -inf restituisce l'indice 0, cioè lambda = 1.0.
 def restart_lambda(logits, weights, fractions, scale, bias):
+    """Massimizza i savings pesati tra le threshold con risk empirico pesato ≤ EPS."""
     scores, predictions = tables(logits, scale, bias)
-    # Tutte le threshold insieme: scores (N, 8) contro LAMBDAS (K,) -> exits (K, N).
-    exits = first_exit(scores[None, :, :], LAMBDAS[:, None, None])
-    # Per ogni threshold e input, la prediction all'exit scelto: (K, N).
-    exit_predictions = np.take_along_axis(predictions[None, :, :], exits[..., None], axis=2)[..., 0]
-    disagree = (exit_predictions != predictions[None, :, 8]).astype(float)
+    # Dalla grid LAMBDAS (K,) e dagli score (N, 8) si ottengono gli indici degli exit (K, N).
+    exits = first_exit(scores, LAMBDAS[:, None, None])
+    # Per ogni threshold e input si legge la classe dell'exit scelto, con shape (K, N).
+    exit_predictions = predictions[np.arange(len(logits)), exits]
+    disagree = (exit_predictions != predictions[:, 8]).astype(float)
     normalized = weights / weights.sum()
-    # risk e savings pesati per ogni threshold, shape (K,).
-    risk = (disagree * normalized[None]).sum(axis=1)
-    savings = 1.0 - (fractions[exits] * normalized[None]).sum(axis=1)
+    # Le medie pesate sugli N input danno risk e savings di shape (K,).
+    risk = (disagree * normalized).sum(axis=1)
+    savings = 1.0 - (fractions[exits] * normalized).sum(axis=1)
+    # Dove il risk pesato supera EPS, sostituiamo i savings con −inf per escludere la threshold da argmax.
     best = int(np.argmax(np.where(risk <= EPS, savings, -np.inf)))
     return float(LAMBDAS[best])
 
 
-# Threshold certificata con UCB-WSR sulla consistency per i logits dati. Con scores (N, 8) si usa uno score
-# personalizzato al posto della max softmax degli exit 1..8 (quello di controller_cost_aware).
 def ucb_lambda(logits, scores=None):
-    if scores is not None:
-        # Score 1.0 per exit 9 in coda: analysis.consistency_losses vuole 9 colonne, (N, 8) -> (N, 9).
-        scores = np.concatenate([scores, np.ones((len(scores), 1), np.float32)], axis=1)
+    """Calibra la threshold con UCB-WSR usando la max softmax o gli score cost-aware (N, 8)."""
     losses, _ = consistency_losses(logits, scores)
     return float(LAMBDAS[ucb_index(losses)])
 
 
-# Stream deterministico per n_reps repetition parallele: domain di ogni step e riga del pool pescata.
 class Stream:
+    """Genera uno stream per repetition, con un segmento clean seguito da uno shifted."""
 
-    # segments è una lista [(domain, lunghezza), ...] con domain diversi, per esempio [("clean", 10000),
-    # ("fog:3", 30000)]; rows ha shape (n_reps, n_inputs) e passa dal pool di adaptation a quello di evaluation a
-    # T_SWITCH.
-    def __init__(self, segments, n_reps, seed):
-        self.names = [name for name, _ in segments]
-        # Indice del domain a ogni step, shape (n_inputs,).
-        self.domains = np.concatenate([np.full(length, index) for index, (_, length) in enumerate(segments)])
-        n_inputs = len(self.domains)
-        # Step di inizio di ogni segmento.
-        self.starts = list(np.cumsum([0] + [length for _, length in segments])[:-1])
+    def __init__(self, domain, n_clean, n_shifted, n_reps, seed):
+        self.names = ["clean", domain]
+        self.shift = n_clean
+        n_inputs = n_clean + n_shifted
         rng = np.random.default_rng(seed)
-        # Sampling with replacement: righe 0..2999 (adaptation) prima di T_SWITCH, 3000..5999 (evaluation) dopo.
+        # Estraiamo le immagini con reinserimento, quindi la stessa immagine può ricomparire.
+        # Ogni riga della matrice (n_reps, n_inputs) è una repetition dello stream.
         self.rows = rng.integers(N_ADAPT, size=(n_reps, n_inputs))
+        # Da T_SWITCH si estraggono solo righe del pool di evaluation.
         self.rows[:, T_SWITCH:] = N_ADAPT + rng.integers(N_EVAL, size=(n_reps, n_inputs - T_SWITCH))
 
 
-# Simula un metodo su tutte le repetition dello stream. method è il dizionario di run_online.method_spec:
-# - "fixed": una threshold fissa per segmento (clean_threshold, recalibrated_threshold), senza controller né audit;
-# - altrimenti il controller con audit (controller); "scores" sostituisce la max softmax con score fissi
-#   (controller_cost_aware); "adapt" aggiunge la fase di adaptation, che parte esattamente allo shift
-#   (controller_maps_oracle) e finisce con un solo fit delle map.
-# Restituisce per ogni step il costo netto (cost) e il disagreement con exit 9 (z), array (n_reps, n_inputs).
 def simulate(stream, base, fractions, dataset, method, threshold_init, seed):
+    """Restituisce costo e disagreement per ogni repetition e step, entrambi di shape (n_reps, n_inputs)."""
     rng = np.random.default_rng(seed)
     n_reps, n_inputs = stream.rows.shape
     all_reps = np.arange(n_reps)
-    names = stream.names
-    # Una copia delle tabelle per ogni repetition, perché l'adaptation le cambia repetition per repetition:
-    # score (n_reps, N_POOL, 8) e prediction (n_reps, N_POOL, 9) per ogni domain.
+    # Una copia per repetition permette fit indipendenti. Per ciascun dominio gli score hanno
+    # shape (n_reps, N_POOL, 8) e le predizioni (n_reps, N_POOL, 9).
+    custom_scores = method.get("scores", {})
     score_tables, prediction_tables = [], []
-    for name in names:
-        scores, predictions = tables(base["logits"][name])
-        if "scores" in method:
-            scores = np.asarray(method["scores"][name], np.float32)
+    for name in stream.names:
+        scores, predictions = tables(base["logits"][name], scores=custom_scores.get(name))
         score_tables.append(np.broadcast_to(scores, (n_reps,) + scores.shape).copy())
         prediction_tables.append(np.broadcast_to(predictions, (n_reps,) + predictions.shape).copy())
-    fixed_thresholds = method.get("fixed")
+    fixed_threshold = method.get("fixed")
     adapt = method.get("adapt", False)
     thresholds = np.full(n_reps, threshold_init, dtype=np.float64)
+    # cost include audit e fit. z vale 1 se l'exit scelto e l'exit 9 predicono classi diverse.
     out = {key: np.zeros((n_reps, n_inputs), dtype=np.float32) for key in ["cost", "z"]}
 
-    # Stato della fase di adaptation per repetition: fase in corso, buffer delle righe osservate e numero di righe
-    # utili al fit (quelle non di holdout).
     in_phase = np.zeros(n_reps, dtype=bool)
-    buffers = [[] for _ in range(n_reps)]
-    n_fit_rows = np.zeros(n_reps, dtype=int)
+    fit_rows = [[] for _ in range(n_reps)]
+    holdout_rows = [[] for _ in range(n_reps)]
 
     for t in range(n_inputs):
-        domain = stream.domains[t]
-        # clean_threshold e recalibrated_threshold: threshold fissa del segmento in cui cade lo step t.
-        if fixed_thresholds is not None:
-            segment = int(np.searchsorted(stream.starts, t, side="right") - 1)
-            thresholds[:] = fixed_thresholds[segment]
-        if adapt and t == stream.starts[1]:
-            # Partenza oracle: la fase inizia per tutte le repetition esattamente allo shift (inizio del secondo
-            # segmento).
-            in_phase[:] = True
-        # Riga del pool pescata da ogni repetition allo step t, shape (n_reps,).
+        # Il dominio vale 0 per il tratto clean e 1 dopo lo shift.
+        domain = int(t >= stream.shift)
+        if t == stream.shift:
+            # I riferimenti offline usano una threshold fissa per segmento.
+            if fixed_threshold is not None:
+                thresholds[:] = fixed_threshold
+            # Solo il metodo oracle avvia l'adaptation esattamente allo shift.
+            in_phase[:] = adapt
+        # Una riga del pool per ogni repetition, con shape (n_reps,).
         rows = stream.rows[:, t]
 
-        # Exit dell'input corrente per ogni repetition: scores (n_reps, 8), predictions (n_reps, 9),
-        # exits (n_reps,) con 8 = exit 9 se nessuna head supera la threshold.
+        # Gli score (n_reps, 8) determinano gli exit (n_reps,). Nelle predizioni (n_reps, 9)
+        # la colonna 8 corrisponde all'exit 9, usato se nessuno score supera la threshold.
         scores = score_tables[domain][all_reps, rows]
         predictions = prediction_tables[domain][all_reps, rows]
         exits = first_exit(scores, thresholds[:, None])
-        # Chi arriva a exit 9 concorda sempre con exit 9, quindi il disagreement è possibile solo per exits < 8.
-        disagree = (predictions[all_reps, exits] != predictions[:, 8]) & (exits < 8)
-        audit_rate = np.where(in_phase, AUDIT_RATE_ADAPT, AUDIT_RATE)
-        # Audit casuale solo sugli early exit e mai con threshold fisse (clean_threshold, recalibrated_threshold).
-        audited = (rng.random(n_reps) < audit_rate) & (exits < 8) & (fixed_thresholds is None)
-        # Un early exit sottoposto ad audit paga anche il resto della network fino a exit 9.
-        out["cost"][:, t] = fractions[exits] + audited * (fractions[8] - fractions[exits])
+        # Il simulatore conosce l'exit 9 per ogni input e può misurare il risk su tutto lo stream.
+        # Per aggiornare la threshold, il controller osserva il disagreement solo tramite gli audit.
+        disagree = predictions[all_reps, exits] != predictions[:, 8]
         out["z"][:, t] = disagree
-        if fixed_thresholds is None:
-            # audited * disagree / audit_rate stima il disagreement senza bias (Horvitz-Thompson): la threshold sale
-            # se la stima supera EPS e scende altrimenti. Non c'è limite sopra 1.0: con threshold > 1 tutti gli
-            # input arrivano a exit 9, non c'è disagreement e la threshold torna a scendere.
-            thresholds = np.maximum(0.0, thresholds + GAMMA * (audited * disagree / audit_rate - EPS))
+        out["cost"][:, t] = fractions[exits]
+        # I due metodi a threshold fissa non fanno audit né aggiornamenti online.
+        if fixed_threshold is not None:
+            continue
+
+        audit_rate = np.where(in_phase, AUDIT_RATE_ADAPT, AUDIT_RATE)
+        audited = (rng.random(n_reps) < audit_rate) & (exits < 8)
+        # In caso di audit si paga l'intero forward fino all'exit 9.
+        out["cost"][audited, t] = fractions[8]
+        # L'audit osserva solo una frazione degli early exit. Dividere per la probabilità
+        # di audit dà una stima non distorta del disagreement (Horvitz-Thompson).
+        estimate = audited * disagree / audit_rate
+        # Se la stima supera EPS, la threshold sale e diventa più difficile uscire prima.
+        # Sopra 1 tutti gli input arrivano all'exit 9 e la threshold torna a scendere.
+        thresholds = np.maximum(0.0, thresholds + GAMMA * (estimate - EPS))
         if not adapt:
             continue
 
-        # Nel buffer vanno solo gli input di cui si conoscono i logits di exit 9: gli early exit con audit
-        # e input arrivati naturalmente a exit 9.
+        # I logits del teacher sono disponibili per gli early exit con audit e per chi arriva all'exit 9.
         for rep in np.flatnonzero((audited | (exits == 8)) & in_phase):
             row = int(rows[rep])
-            # Inclusion probability (audit_rate oppure 1.0): il weight 1 / rate corregge il bias verso gli input
-            # che arrivano a exit 9.
-            rate = float(audit_rate[rep]) if audited[rep] else 1.0
-            buffers[rep].append((domain, row, rate))
-            if not is_holdout(row):
-                n_fit_rows[rep] += 1
-        # Fit delle map per le repetition in fase che hanno raccolto N_TARGET righe (escluso l'holdout).
-        for rep in [rep for rep in np.flatnonzero(in_phase) if n_fit_rows[rep] >= N_TARGET]:
-            fit_rows = [entry for entry in buffers[rep] if not is_holdout(entry[1])]
-            holdout_rows = [entry for entry in buffers[rep] if is_holdout(entry[1])]
-            logits = np.stack([base["logits"][names[domain_index]][row] for domain_index, row, _ in fit_rows])
-            weights = np.array([1.0 / rate for _, _, rate in fit_rows])
-            scale, bias, evaluations = fit_vector_scaling(logits, weights)
-            # Il costo del fit, in forward pass equivalenti, viene addebitato allo step t.
-            out["cost"][rep, t] += fit_cost(evaluations, len(fit_rows), logits.shape[2], dataset)
-            # Da qui la repetition usa le tabelle ricalcolate con le nuove map, per tutti i domain.
-            for domain_index, name in enumerate(names):
-                score_tables[domain_index][rep], prediction_tables[domain_index][rep] = tables(
-                    base["logits"][name], scale, bias)
-            if holdout_rows:
-                holdout_logits = np.stack(
-                    [base["logits"][names[domain_index]][row] for domain_index, row, _ in holdout_rows])
-                holdout_weights = np.array([1.0 / rate for _, _, rate in holdout_rows])
-                risk, standard_error = risk_at(holdout_logits, holdout_weights, scale, bias, thresholds[rep])
-                # Regola operativa sull'holdout: la threshold si ricalcola solo se il risk pesato dista da EPS
-                # più di RESTART_TEST standard error.
+            # Un early exit entra nel campione solo con un audit. Il peso 1 / audit_rate compensa
+            # questa selezione. Chi arriva direttamente all'exit 9 ha sempre peso 1.
+            weight = 1.0 / audit_rate[rep] if audited[rep] else 1.0
+            if is_holdout(row):
+                holdout_rows[rep].append((row, weight))
+                continue
+
+            fit_rows[rep].append((row, weight))
+            if len(fit_rows[rep]) < N_TARGET:
+                continue
+
+            # Il fit parte una sola volta, dopo 3.000 osservazioni fuori dall'holdout.
+            # Contiamo anche le ripetizioni della stessa immagine.
+            logits = base["logits"][stream.names[domain]]
+            indices, weights = zip(*fit_rows[rep])
+            scale, bias, evaluations = fit_vector_scaling(logits[list(indices)], np.array(weights))
+            out["cost"][rep, t] += fit_cost(evaluations, N_TARGET, logits.shape[2], dataset)
+            score_tables[domain][rep], prediction_tables[domain][rep] = tables(logits, scale, bias)
+
+            # Il restart scatta se il risk sull'holdout dista da EPS più di due standard error.
+            # È una regola empirica e non fornisce la certificazione WSR.
+            if holdout_rows[rep]:
+                indices, weights = zip(*holdout_rows[rep])
+                held_logits = logits[list(indices)]
+                held_weights = np.array(weights)
+                risk, standard_error = risk_at(held_logits, held_weights, scale, bias, thresholds[rep])
                 if abs(risk - EPS) > RESTART_TEST * standard_error:
-                    thresholds[rep] = restart_lambda(holdout_logits, holdout_weights, fractions, scale, bias)
-            # Fase chiusa: niente altri fit per questa repetition.
+                    thresholds[rep] = restart_lambda(held_logits, held_weights, fractions, scale, bias)
             in_phase[rep] = False
-            buffers[rep], n_fit_rows[rep] = [], 0
     return out

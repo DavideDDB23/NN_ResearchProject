@@ -1,13 +1,9 @@
-"""Rigenera le tre figure di `docs/figures/` dalle tabelle di `results/`.
-
-Figura 1: savings offline per severity. Figura 2: scomposizione del consistency risk alla threshold di
-recalibrated_threshold. Figura 3: stream online con shift a gradino. Ogni metodo compare con il suo nome nel codice,
-una breve descrizione e lo stesso colore in tutte le figure.
-"""
+"""Rigenera le tre figure in docs/figures usando soltanto le tabelle di results."""
 
 import os
 
 import matplotlib
+# Il backend Agg permette di salvare i PNG anche senza un display.
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
@@ -17,16 +13,13 @@ from matplotlib.transforms import blended_transform_factory
 
 from eesavings.analysis import DATASETS, EPS, REGIMES
 
-# Cartella delle figure, relativa alla root della repo.
 OUT_DIR = "docs/figures"
-# Le curve online sono salvate a blocchi di BLOCK input (come in run_online.py) e disegnate a step di STEP input.
+# Le curve sono salvate ogni 100 input e disegnate ogni 500.
 BLOCK = 100
 STEP = 500
 DATASET_TITLES = {"cifar10": "CIFAR-10", "cifar100": "CIFAR-100"}
-# Colori di testo, testo secondario, grid, assi e sfondo della zona evidenziata.
 TEXT, TEXT2, GRID, AXIS, WASH = "#191919", "#666666", "#e6e6e6", "#999999", "#f2f2f2"
 
-# Stile matplotlib comune alle tre figure.
 PLOT_RC = {
     "font.size": 8.5, "axes.titlesize": 9, "axes.labelsize": 8.5, "legend.fontsize": 7.6, "xtick.labelsize": 7.8,
     "ytick.labelsize": 7.8, "axes.edgecolor": AXIS, "axes.labelcolor": TEXT, "xtick.color": TEXT2,
@@ -36,8 +29,7 @@ PLOT_RC = {
     "lines.solid_joinstyle": "round", "savefig.dpi": 200, "savefig.bbox": "tight", "savefig.pad_inches": 0.04,
 }
 
-# Colore fisso di ogni metodo, uguale in tutte le figure; i colori che compaiono nella stessa figura restano
-# distinguibili anche con daltonismo. La label di legenda è il nome del metodo nel codice seguito da cosa fa.
+# Ogni metodo mantiene lo stesso nome e lo stesso colore in tutte le figure.
 METHOD_COLOR = {"clean_threshold": "#ec4647", "recalibrated_threshold": "#008a17", "head_adaptation": "#6a4ce2",
                 "controller": "#257de0", "controller_cost_aware": "#f2a600", "controller_maps_oracle": "#00b894"}
 METHOD_LABEL = {
@@ -50,31 +42,26 @@ METHOD_LABEL = {
 }
 
 
-# Scrive il titolo della figura subito sopra la legenda, che sta in cima alla figura.
 def title_above_legend(fig, legend, text):
-    # Il draw fissa la posizione della legenda; la sua estensione si converte in coordinate della figura.
+    """Posiziona il titolo subito sopra la legenda, in coordinate relative alla figura."""
+    # Il primo rendering serve a misurare l'altezza effettiva della legenda.
     fig.canvas.draw()
     legend_top = legend.get_window_extent().transformed(fig.transFigure.inverted()).y1
     fig.suptitle(text, y=legend_top + 0.01, va="bottom", fontsize=9.5)
 
 
-# Figura 1: savings offline al variare della severity per clean_threshold, recalibrated_threshold e head_adaptation,
-# un pannello per dataset e regime.
-# La severity 0 è il clean; ogni punto è la media sulle 15 corruption standard, sugli split e sulle network.
-def fig1_offline_savings():
-    results = pd.read_csv("results/offline.csv.gz")
+def fig1_offline_savings(results):
+    """Figura 1. Mostra i savings al variare della severity per ogni dataset e regime di training."""
     groups = ["dataset", "regime", "method", "severity"]
-    # Ogni network ha lo stesso numero di righe per severity, quindi la media sulle righe è la media delle network.
-    # Il punto clean (severity 0) è lo stesso per clean_threshold e recalibrated_threshold.
+    # Si calcola la media dei savings su seed, corruption e split. A severity 0 i metodi coincidono sul clean.
     table = results[results.method != "head_adaptation"].groupby(groups).savings.mean().reset_index(name="value")
     clean = table[table.method == "clean"]
     table = pd.concat([table[table.method != "clean"], clean.assign(method="clean_threshold"),
                        clean.assign(method="recalibrated_threshold")])
     table = table.sort_values(groups)
 
-    # head_adaptation si disegna come la media di recalibrated_threshold sui 5 split più il guadagno appaiato
-    # head_adaptation - recalibrated_threshold sulle righe dove head_adaptation esiste (3 split). A severity 0 il
-    # guadagno manca e vale 0, quindi la curva parte dal punto clean.
+    # L'adaptation è disponibile su tre dei cinque split. Si misura il gain sui tre split comuni ai due metodi
+    # e lo si somma alla media di recalibrated_threshold sui cinque split. Sul clean il gain è zero.
     key = ["dataset", "regime", "seed", "corruption", "severity", "split"]
     adapted = results[results.method == "head_adaptation"].set_index(key).savings
     recalibrated = results[results.method == "recalibrated_threshold"].set_index(key).savings
@@ -88,7 +75,7 @@ def fig1_offline_savings():
 
     methods = ["clean_threshold", "recalibrated_threshold", "head_adaptation"]
     with plt.rc_context(PLOT_RC):
-        # Grid 2 x 4: righe = dataset, colonne = regimi di training; asse y condiviso per riga.
+        # Nella griglia 2 × 4 ogni riga è un dataset e ogni colonna un regime di training.
         fig, axes = plt.subplots(2, 4, figsize=(13, 5.6), sharex=True, sharey="row")
         for row_index, dataset in enumerate(DATASETS):
             for col_index, regime in enumerate(REGIMES):
@@ -115,11 +102,9 @@ def fig1_offline_savings():
     print("saved", path)
 
 
-# Figura 2: share E1, E2 ed E3 del consistency risk realizzato alla threshold di recalibrated_threshold (stacked bar
-# che sommano a 1) per severity, con l'accuracy di exit 9 sovrapposta come linea.
-def fig2_consistency_decomposition():
-    results = pd.read_csv("results/offline.csv.gz")
-    # Sul clean (severity 0) la threshold clean è anche quella di recalibrated_threshold, quindi entrano le righe clean.
+def fig2_consistency_decomposition(results):
+    """Figura 2. Scompone il consistency risk dopo la ricalibrazione e mostra l'accuracy dell'exit 9."""
+    # A severity 0 la threshold ricalibrata coincide con quella clean.
     recalibrated = results[results.method.isin(["clean", "recalibrated_threshold"])]
     summary = recalibrated.groupby(["dataset", "severity"])[["risk", "E1", "E2", "E3", "acc9"]].mean().reset_index()
     parts = [
@@ -132,27 +117,26 @@ def fig2_consistency_decomposition():
         for ax, (dataset, title) in zip(axes, DATASET_TITLES.items()):
             group = summary[summary.dataset == dataset].sort_values("severity")
             severities = group.severity.to_numpy()
-            # Stacked bar: ogni componente parte dalla somma di quelle precedenti.
+            # Le tre quote si calcolano come rapporti tra medie e si sommano fino a 1.
             bottom = np.zeros(len(group))
             for column, _, color in parts:
                 share = (group[column] / group.risk).to_numpy()
                 ax.bar(severities, share, width=0.62, bottom=bottom, color=color,
                        edgecolor="white", linewidth=1.2, zorder=2)
                 bottom += share
+            # Se il disagreement fosse indipendente dalla correttezza dell'exit 9, E1 / risk coinciderebbe con acc9.
             ax.plot(severities, group.acc9, color=TEXT, lw=1.3, zorder=3)
             ax.plot(severities, group.acc9, "o", color=TEXT, ms=4.2, mec="white", mew=1.0, zorder=4)
-            # Valore della quota E1 scritto al centro della sua barra, senza lo zero iniziale (".62").
+            # Il numero nella prima sezione della barra indica la quota di disagreement dannosi.
             for severity_value, e1_share in zip(severities, group.E1 / group.risk):
                 ax.text(severity_value, e1_share / 2, f"{e1_share:.2f}".replace("0.", "."), ha="center", va="center",
                         fontsize=6.8, color="white", zorder=4)
-            # La prima severity è 0, etichettata come clean.
             ax.set_xticks(severities, ["clean"] + [str(severity) for severity in severities[1:]])
             ax.set_xlabel("severity")
             ax.set_title(title, pad=4)
             ax.set_ylim(0, 1.0)
         axes[0].set_ylabel("share of the consistency risk")
         fig.subplots_adjust(wspace=0.08)
-        # Se i disagreement fossero indipendenti dalla correttezza di exit 9, la share E1 sarebbe pari ad acc9.
         handles = [plt.Rectangle((0, 0), 1, 1, color=color) for _, _, color in parts]
         handles.append(Line2D([], [], color=TEXT, lw=1.3, marker="o", ms=4.2, mec="white"))
         labels = [label for _, label, _ in parts] + [
@@ -167,17 +151,16 @@ def fig2_consistency_decomposition():
     print("saved", path)
 
 
-# Scrive nel margine destro il nome di ogni curva, con un trattino del suo colore. ends contiene tuple
-# (y, nome, colore); le label sono ordinate per y e distanziate di almeno min_gap (in coordinate dei dati) per non
-# sovrapporsi.
 def end_labels(ax, ends, min_gap):
+    """Scrive i nomi delle curve a destra, distanziandoli di almeno min_gap per evitare sovrapposizioni."""
+    # Ogni elemento di ends contiene la media sugli ultimi 10.000 input, il nome del metodo e il colore.
     ordered = sorted(ends)
     positions = [entry[0] for entry in ordered]
     for index in range(1, len(positions)):
         positions[index] = max(positions[index], positions[index - 1] + min_gap)
-    # Ricentra la pila di label distanziate sulla media delle y originali.
+    # Dopo aver separato le label, si riporta il gruppo all'altezza media originale.
     shift = np.mean([entry[0] for entry in ordered]) - np.mean(positions)
-    # x in coordinate dell'asse (oltre 1 = fuori dal pannello, a destra), y in coordinate dei dati.
+    # La x è relativa all'asse (oltre 1 si è nel margine), la y è espressa nelle unità dei dati.
     transform = blended_transform_factory(ax.transAxes, ax.transData)
     for (_, name, color), y_pos in zip(ordered, positions):
         ax.plot([1.02, 1.08], [y_pos + shift] * 2, transform=transform, color=color, lw=1.6, clip_on=False)
@@ -185,15 +168,13 @@ def end_labels(ax, ends, min_gap):
                 clip_on=False)
 
 
-# Media i valori a blocchi di BLOCK input su intervalli da STEP input: (n_blocks,) -> (n_blocks // 5,).
 def coarse(values):
+    """Media cinque blocchi da 100 input alla volta, da (n_blocks,) a (n_blocks // 5,)."""
     return values.reshape(-1, STEP // BLOCK).mean(axis=1)
 
 
-# Figura 3: stream online a severity 3 (10.000 input clean, poi 30.000 shiftati), medie su network e corruption.
-# Colonne = dataset; in alto il consistency risk, in basso i net savings, con il nome di ogni metodo a destra
-# all'altezza della sua media sugli ultimi 10.000 input (zona evidenziata).
 def fig3_online_step_shift():
+    """Figura 3. Mostra il risk e i net savings medi prima e dopo lo shift a severity 3."""
     curves = pd.read_csv("results/online_curves.csv.gz")
     methods = ["clean_threshold", "recalibrated_threshold", "controller", "controller_cost_aware",
                "controller_maps_oracle"]
@@ -203,18 +184,19 @@ def fig3_online_step_shift():
         for col_index, (dataset, title) in enumerate(DATASET_TITLES.items()):
             for row_index, metric in enumerate(["risk", "net"]):
                 ax = axes[row_index, col_index]
+                # La linea verticale segna lo shift dopo 10.000 input. La fascia evidenzia gli ultimi 10.000.
                 ax.axvspan(30, 40, color=WASH, zorder=0, lw=0)
                 ax.axvline(10, color=AXIS, lw=0.8, zorder=1)
                 ends = []
                 for method in methods:
                     curve = curves[(curves.dataset == dataset) & (curves.method == method)].sort_values("start")
-                    # Ascissa in migliaia di input, al centro di ogni intervallo da STEP input.
+                    # L'ascissa è il centro del blocco di 500 input, espresso in migliaia.
                     x_thousands = coarse(curve.start.to_numpy() + BLOCK / 2) / 1000
                     ax.plot(x_thousands, coarse(curve[metric].to_numpy()), color=METHOD_COLOR[method], zorder=2)
                     ends.append((curve[metric][curve.start >= 30000].mean(), method, METHOD_COLOR[method]))
                 ax.set_xlim(0, 40)
                 if row_index == 0:
-                    # x in coordinate dei dati, y in coordinate dell'asse (0 in basso, 1 in alto).
+                    # La x segue i dati, la y è relativa all'altezza del pannello.
                     transform = blended_transform_factory(ax.transData, ax.transAxes)
                     ax.text(10.4, 0.985, "shift", transform=transform, ha="left", va="top", fontsize=7, color=TEXT2)
                     ax.text(30.4, 0.985, "last 10,000", transform=transform, ha="left", va="top", fontsize=6.8,
@@ -240,11 +222,12 @@ def fig3_online_step_shift():
     print("saved", path)
 
 
-# Genera le tre figure in OUT_DIR.
 def main():
+    """Crea la cartella di destinazione e salva le tre figure."""
     os.makedirs(OUT_DIR, exist_ok=True)
-    fig1_offline_savings()
-    fig2_consistency_decomposition()
+    results = pd.read_csv("results/offline.csv.gz")
+    fig1_offline_savings(results)
+    fig2_consistency_decomposition(results)
     fig3_online_step_shift()
 
 

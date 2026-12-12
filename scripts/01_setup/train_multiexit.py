@@ -1,9 +1,4 @@
-"""Training delle 24 ResNet-20 multi-exit: 2 dataset x 4 training regime x 3 seed.
-
-Ogni run salva `model.pt` e `log.csv` in `outputs/cifar/<dataset>/<regime>/seed<seed>`. `disjoint` e `mixed` partono
-dallo stesso backbone di fase 1, allenato una sola volta per dataset e seed in `outputs/cifar/<dataset>/backbone`.
-I run che hanno già `model.pt` vengono saltati, così lo script interrotto riparte da dove era arrivato.
-"""
+"""Training di 24 reti, una per ogni combinazione di 2 dataset, 4 regimi e 3 seed."""
 
 import argparse
 import os
@@ -11,45 +6,43 @@ import os
 import torch
 from torch.utils.data import DataLoader
 
-from eesavings.analysis import CIFAR_DIR, DATASETS, REGIMES, SEEDS, run_dir
+from eesavings.analysis import DATASETS, REGIMES, SEEDS, run_dir
 from eesavings.data import NUM_CLASSES, cifar_datasets
 from eesavings.models import MultiExitResNet20, default_device
 from eesavings.train import train_regime
 
-# Epoch per fase (ogni regime ne fa 2 * EPOCHS in totale) e batch size del training.
+# Due fasi da 160 epoche o una sola da 320, a seconda del regime.
 EPOCHS = 160
 BATCH_SIZE = 128
 
 
-# Prepara dati e DataLoader di un run (dataset, regime, seed) e lancia il training del regime.
 def train_one(dataset, regime, seed, device, workers):
-    # Training (45.000 immagini, con augmentation) e validation (5.000); il test set non serve qui.
-    train_set, val_set, _ = cifar_datasets(dataset)
-    # Seed globale: fissa l'initialization dei weight del model creato da make_model.
+    """Prepara i dati e avvia il training per un dataset, un regime e un seed."""
+    # Il training usa 45.000 immagini con data augmentation. La validation ne usa 5.000 senza augmentation.
+    train_set, val_set = cifar_datasets(dataset)
+    # Il seed iniziale determina i pesi di partenza.
     torch.manual_seed(seed)
     if device == "cuda":
-        # Su GPU cudnn sceglie l'algoritmo di convoluzione più veloce per le shape usate.
+        # cuDNN seleziona l'algoritmo di convoluzione più veloce per le shape del modello.
         torch.backends.cudnn.benchmark = True
-    # Generator dedicato allo shuffle del train_loader; train_phase lo ri-semina all'inizio di ogni fase. I worker non
-    # sono persistenti: a ogni epoch ripartono con un seed preso dal generator, quindi ordine e augmentation di una fase
-    # dipendono solo dal suo seed, anche quando disjoint o mixed allena prima il backbone nello stesso processo.
+    # Un generatore dedicato controlla l'ordine dei batch. Ogni fase reimposta il proprio seed.
     generator = torch.Generator().manual_seed(seed)
     loader_args = dict(num_workers=workers, pin_memory=device == "cuda")
     train_loader = DataLoader(train_set, batch_size=BATCH_SIZE, shuffle=True, generator=generator, **loader_args)
     val_loader = DataLoader(val_set, batch_size=500, shuffle=False, **loader_args)
 
-    # Crea una MultiExitResNet20 nuova con il numero di classi del dataset.
     def make_model():
+        """Crea una rete con un logit per classe a ogni exit."""
         return MultiExitResNet20(NUM_CLASSES[dataset])
 
-    # Backbone di fase 1 di disjoint e mixed: train_regime lo allena se manca, altrimenti lo riusa.
-    backbone_dir = os.path.join(CIFAR_DIR, dataset, "backbone", f"seed{seed}")
+    # disjoint e mixed condividono la prima fase a parità di dataset e seed.
+    backbone_dir = run_dir(dataset, "backbone", seed)
     train_regime(make_model, regime, train_loader, val_loader, EPOCHS, device, run_dir(dataset, regime, seed),
                  backbone_dir, seed=seed)
 
 
-# Allena in sequenza tutti i run che non hanno ancora un checkpoint.
 def main():
+    """Salta le reti già salvate. Se una fase si interrompe, riparte dalla prima epoca."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default=default_device())
     parser.add_argument("--workers", type=int, default=4)

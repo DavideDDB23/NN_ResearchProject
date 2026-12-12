@@ -1,14 +1,14 @@
-# Exclude datasets, generated outputs, and external repos from git.
+# Dataset, output degli esperimenti e repository esterni.
 /data/
 /outputs/
 /third_party/
 
-# Python build and cache files.
+# File di build e cache di Python.
 __pycache__/
 *.py[cod]
 *.egg-info/
 
-# Generated binaries, checkpoints, arrays, and logs.
+# File binari, checkpoint, array e log.
 *.log
 *.zip
 *.p
@@ -18,6 +18,6 @@ __pycache__/
 *.pt
 *.pth
 
-# Operating system and editor files.
+# File del sistema operativo e dell'editor.
 .DS_Store
 .vscode/
